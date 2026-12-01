@@ -25,7 +25,7 @@ mod tray_status;
 pub mod ui;
 
 pub const APP_NAME: &str = "TalkRecorder";
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = env!("TALKRECORDER_PRODUCT_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SpeechState {

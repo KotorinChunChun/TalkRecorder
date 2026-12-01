@@ -5,6 +5,7 @@ param()
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
+$previousRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $root
 try {
     # Panic の位置情報などにビルド端末の絶対パスを残さない。
@@ -27,7 +28,7 @@ try {
     $metadata = cargo metadata --locked --format-version 1 --filter-platform $target | ConvertFrom-Json -Depth 80
     if ($LASTEXITCODE -ne 0) { throw 'Cargo の依存情報を取得できません' }
     $app = $metadata.packages | Where-Object id -eq $metadata.resolve.root
-    $version = $app.version
+    $version = (Get-Content -LiteralPath 'tool.json' -Raw | ConvertFrom-Json).version
     $executables = @('TalkRecorder.exe', 'TalkRecorder-cli.exe' | ForEach-Object {
         Join-Path $metadata.target_directory "release/$_"
     })
@@ -35,6 +36,7 @@ try {
         $item = Get-Item -LiteralPath $exe
         $resource = $item.VersionInfo
         if ($resource.ProductName -ne 'TalkRecorder' -or $resource.FileVersion -ne $version -or
+            $resource.ProductVersion -ne $version -or
             $resource.OriginalFilename -ne $item.Name) {
             throw '配布EXEの製品名・ファイル版が一致しません'
         }
@@ -58,7 +60,7 @@ try {
     foreach ($dir in @($stage, "$stage/docs", "$stage/scripts", "$stage/licenses", $release)) {
         [IO.Directory]::CreateDirectory($dir) | Out-Null
     }
-    Copy-Item -LiteralPath ($executables + @('README.md', 'LICENSE')) -Destination $stage
+    Copy-Item -LiteralPath ($executables + @('README.md', 'LICENSE', 'tool.json')) -Destination $stage
     Copy-Item -LiteralPath docs/user-guide.md,docs/features.md,docs/denoise-plugins.md,docs/development.md -Destination "$stage/docs"
     Copy-Item -LiteralPath scripts/Prepare-Speech.ps1,scripts/Prepare-Encoder.ps1 -Destination "$stage/scripts"
     $reachable = [Collections.Generic.HashSet[string]]::new()
@@ -96,5 +98,6 @@ try {
     "$sha  $zipName" | Set-Content -LiteralPath (Join-Path $release 'SHA256SUMS.txt') -Encoding ascii
     $zip
 } finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousRustFlags
     Pop-Location
 }

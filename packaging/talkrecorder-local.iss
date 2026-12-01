@@ -12,6 +12,9 @@
 AppId=KotorinToys.TalkRecorder
 AppName=TalkRecorder
 AppVersion={#ToolVersion}
+VersionInfoVersion={#ToolVersion}
+VersionInfoTextVersion={#ToolVersion}
+VersionInfoProductTextVersion={#ToolVersion}
 DefaultDirName={localappdata}\Programs\TalkRecorder
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os

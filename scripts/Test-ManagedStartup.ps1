@@ -9,7 +9,7 @@ if (Get-Process TalkRecorder -ErrorAction SilentlyContinue) {
 }
 $root = Split-Path $PSScriptRoot
 $version = (Get-Item -LiteralPath $exePath).VersionInfo.FileVersion
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '実行ファイルの版を確認できません' }
+if ($version -notmatch '^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:\.[1-9][0-9]*)?$') { throw '実行ファイルの版を確認できません' }
 $run = Join-Path $root ("dev/history/v$version/logs/managed-" + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($run) | Out-Null
 $cfg = Join-Path $run 'settings.json'
