@@ -160,7 +160,9 @@ impl Aligner {
                 CaptureEvent::Error { track, message } => {
                     bail!("録音トラック {track} の取得に失敗しました: {message}")
                 }
-                CaptureEvent::Ready { .. } | CaptureEvent::Timing { .. } => Ok(()),
+                CaptureEvent::Ready { .. }
+                | CaptureEvent::Timing { .. }
+                | CaptureEvent::Source { .. } => Ok(()),
                 _ => unreachable!(),
             };
         };

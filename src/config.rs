@@ -146,6 +146,11 @@ impl Config {
             };
             ensure!(track.kind == kind, "デバイス枠の種類が不正です");
             ensure!(
+                !track.device_id.starts_with("@default:")
+                    || crate::capture::is_default_selection(kind, &track.device_id),
+                "既定の通信デバイスと録音枠の種類が一致しません"
+            );
+            ensure!(
                 !track.label.trim().is_empty(),
                 "デバイス名を指定してください"
             );

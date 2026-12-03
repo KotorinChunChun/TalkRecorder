@@ -95,6 +95,7 @@ fn write_status(output: &mut impl Write, status: &Status, preview: bool) -> Resu
             json!({
                 "slot": index + 1,
                 "connected": status.connected[index],
+                "source": status.sources[index],
                 "coverage": status.coverage[index],
                 "speech": status.speech[index],
                 "wave_samples": wave.len(),

@@ -132,7 +132,7 @@ impl App {
             ),
         };
         let device_settings = DeviceSettingsStore::new(&config, allow_automatic);
-        let devices = match capture::enumerate_devices() {
+        let devices = match capture::enumerate_sources() {
             Ok(d) => d,
             Err(e) => {
                 message = format!("デバイスを取得できません: {e:#}");
@@ -496,6 +496,9 @@ impl App {
                         });
                         ui.label(if has_input { "入力確認中" } else { "入力待ち" });
                     }
+                    if let Some(source) = status.and_then(|s| s.sources[index].as_ref()) {
+                        ui.label(egui::RichText::new(&source.name).small());
+                    }
                     if let Some(timing) = status.as_ref().and_then(|s| s.timing.get(index)).copied().flatten() {
                         match timing.mode {
                             ClockMode::Native => {},
@@ -541,7 +544,7 @@ impl App {
             .add_enabled(can_edit, egui::Button::new("デバイスを再取得"))
             .clicked()
         {
-            match capture::enumerate_devices() {
+            match capture::enumerate_sources() {
                 Ok(d) => self.devices = d,
                 Err(e) => self.message = format!("{e:#}"),
             }

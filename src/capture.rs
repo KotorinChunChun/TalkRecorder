@@ -16,6 +16,15 @@ pub enum DeviceKind {
     Speaker,
 }
 
+impl DeviceKind {
+    fn default_id(self) -> &'static str {
+        match self {
+            Self::Microphone => "@default:microphone",
+            Self::Speaker => "@default:speaker",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub id: String,
@@ -23,6 +32,28 @@ pub struct DeviceInfo {
     pub kind: DeviceKind,
     pub sample_rate: u32,
     pub channels: u16,
+}
+
+impl DeviceInfo {
+    pub fn follows_default(&self) -> bool {
+        self.id == self.kind.default_id()
+    }
+
+    fn default_selection(kind: DeviceKind) -> Self {
+        Self {
+            id: kind.default_id().into(),
+            name: "Windowsの既定の通信デバイス".into(),
+            kind,
+            sample_rate: 48_000,
+            channels: if kind == DeviceKind::Microphone { 1 } else { 2 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveSource {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug)]
@@ -41,6 +72,10 @@ pub enum CaptureEvent {
         samples: Vec<f32>,
         discontinuity: bool,
         timestamp_valid: bool,
+    },
+    Source {
+        track: usize,
+        source: ActiveSource,
     },
     Timing {
         track: usize,
@@ -63,9 +98,22 @@ pub enum CaptureEvent {
     },
 }
 
-/// Only active endpoints are returned. This does not start an audio stream.
+/// 利用可能な物理デバイスを返す。
 pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
     platform::enumerate_devices()
+}
+
+/// 切断中でも選べる既定デバイス枠を含める。
+pub fn enumerate_sources() -> Result<Vec<DeviceInfo>> {
+    let mut devices = enumerate_devices()?;
+    devices
+        .extend([DeviceKind::Microphone, DeviceKind::Speaker].map(DeviceInfo::default_selection));
+    Ok(devices)
+}
+
+/// 設定の既定枠は機器の接続状態に依存しない。
+pub fn is_default_selection(kind: DeviceKind, id: &str) -> bool {
+    id == kind.default_id()
 }
 
 /// A common monotonic clock, in the same units as WASAPI's packet timestamps.
@@ -105,9 +153,27 @@ pub fn start_capture_resilient(
     stop: Arc<AtomicBool>,
     reconnect_interval: Duration,
 ) -> JoinHandle<Result<()>> {
+    start_capture_excluding(
+        track,
+        device,
+        sender,
+        stop,
+        reconnect_interval,
+        Arc::from([]),
+    )
+}
+
+pub(crate) fn start_capture_excluding(
+    track: usize,
+    device: DeviceInfo,
+    sender: SyncSender<CaptureEvent>,
+    stop: Arc<AtomicBool>,
+    reconnect_interval: Duration,
+    fixed_device_ids: Arc<[String]>,
+) -> JoinHandle<Result<()>> {
     thread::spawn(move || {
         let result = retry_capture(track, &device, &sender, &stop, reconnect_interval, |sink| {
-            platform::capture_with_sink(track, &device, &stop, sink)
+            platform::capture_with_sink(track, &device, &stop, &fixed_device_ids, sink)
         });
         if let Err(error) = &result {
             stop.store(true, Ordering::Release);
@@ -119,6 +185,17 @@ pub fn start_capture_resilient(
         result
     })
 }
+
+#[derive(Debug)]
+struct DefaultChanged;
+
+impl std::fmt::Display for DefaultChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windowsの既定の通信デバイスが切り替わりました")
+    }
+}
+
+impl std::error::Error for DefaultChanged {}
 
 #[derive(Debug)]
 struct DeliveryFailure(&'static str);
@@ -246,9 +323,16 @@ fn retry_capture(
         bail!("再接続間隔は0秒より大きく3600秒以内にしてください");
     }
     let mut state = ReconnectState::new(device.channels);
+    let mut last_failure = None;
     while !stop.load(Ordering::Acquire) {
         state.begin_attempt();
-        let result = attempt(&mut |event| state.forward(event, sender));
+        let mut attempt_connected = false;
+        let result = attempt(&mut |event| {
+            let ready = matches!(event, CaptureEvent::Ready { .. });
+            state.forward(event, sender)?;
+            attempt_connected |= ready;
+            Ok(())
+        });
         if let Err(error) = &result
             && error.downcast_ref::<DeliveryFailure>().is_some()
         {
@@ -257,18 +341,27 @@ fn retry_capture(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        let switched = result
+            .as_ref()
+            .is_err_and(|error| error.is::<DefaultChanged>());
         let message = result.err().map_or_else(
             || "入力が終了したため再接続します".into(),
             |error| format!("再接続待ち: {error:#}"),
         );
-        send_event(
-            sender,
-            CaptureEvent::Connection {
-                track,
-                connected: false,
-                message,
-            },
-        )?;
+        if attempt_connected || last_failure.as_ref() != Some(&message) {
+            send_event(
+                sender,
+                CaptureEvent::Connection {
+                    track,
+                    connected: false,
+                    message: message.clone(),
+                },
+            )?;
+        }
+        last_failure = Some(message);
+        if switched {
+            continue;
+        }
         let deadline = Instant::now() + reconnect_interval;
         while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(
@@ -279,6 +372,28 @@ fn retry_capture(
         }
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn remap_channels(samples: Vec<f32>, input: u16, output: u16) -> Vec<f32> {
+    if input == output {
+        return samples;
+    }
+    samples
+        .chunks_exact(usize::from(input))
+        .flat_map(|frame| {
+            let pair = if output == 1 {
+                [frame.iter().sum::<f32>() / f32::from(input), 0.0]
+            } else if input == 1 {
+                [frame[0]; 2]
+            } else {
+                let surround = frame[2..].iter().sum::<f32>() * 0.5;
+                let scale = 1.0 + (f32::from(input) - 2.0) * 0.5;
+                [(frame[0] + surround) / scale, (frame[1] + surround) / scale]
+            };
+            pair.into_iter().take(usize::from(output))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,7 +519,7 @@ mod platform {
         AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient,
         IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, eCapture, eRender,
+        WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eRender,
     };
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
@@ -601,13 +716,16 @@ mod platform {
         sender: &SyncSender<CaptureEvent>,
         stop: &AtomicBool,
     ) -> Result<()> {
-        capture_with_sink(track, device, stop, &mut |event| send_event(sender, event))
+        capture_with_sink(track, device, stop, &[], &mut |event| {
+            send_event(sender, event)
+        })
     }
 
     pub(super) fn capture_with_sink(
         track: usize,
         device: &DeviceInfo,
         stop: &AtomicBool,
+        fixed_device_ids: &[String],
         sink: &mut dyn FnMut(CaptureEvent) -> Result<()>,
     ) -> Result<()> {
         let _com = ComGuard::new()?;
@@ -618,18 +736,31 @@ mod platform {
             !device.id.contains('\0'),
             "デバイス ID に NUL が含まれています"
         );
-        let endpoint = unsafe { enumerator.GetDevice(PCWSTR(identifier.as_ptr())) }
-            .context("選択したデバイスを開けませんでした")?;
-        let endpoint_type: IMMEndpoint = endpoint.cast()?;
-        let actual_flow = unsafe { endpoint_type.GetDataFlow()? };
         let expected_flow = if device.kind == DeviceKind::Speaker {
             eRender
         } else {
             eCapture
         };
+        let follow_default = device.follows_default();
+        let endpoint = if follow_default {
+            unsafe { enumerator.GetDefaultAudioEndpoint(expected_flow, eCommunications) }
+                .context("Windowsの既定の通信デバイスを待っています")?
+        } else {
+            unsafe { enumerator.GetDevice(PCWSTR(identifier.as_ptr())) }
+                .context("選択したデバイスを開けませんでした")?
+        };
+        let source_id = endpoint_id(&endpoint)?;
+        let endpoint_type: IMMEndpoint = endpoint.cast()?;
         ensure!(
-            actual_flow == expected_flow,
+            unsafe { endpoint_type.GetDataFlow()? } == expected_flow,
             "デバイスの入力・出力種別が設定と一致しません"
+        );
+        ensure!(
+            !follow_default
+                || !fixed_device_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&source_id)),
+            "既定の通信デバイスは別の録音枠で選択されています"
         );
         let client: IAudioClient = unsafe { endpoint.Activate(CLSCTX_ALL, None)? };
         let native_format = TaskMem(unsafe { client.GetMixFormat()? });
@@ -656,16 +787,45 @@ mod platform {
         }
         unsafe { client.Start()? };
         let _running = RunningClient(client);
+        let channels = if follow_default {
+            device.channels
+        } else {
+            format.channels
+        };
+        if follow_default {
+            sink(CaptureEvent::Source {
+                track,
+                source: ActiveSource {
+                    id: source_id.clone(),
+                    name: endpoint_name(&endpoint).unwrap_or_else(|_| source_id.clone()),
+                },
+            })?;
+        }
         sink(CaptureEvent::Ready {
             track,
             sample_rate: format.sample_rate,
-            channels: format.channels,
+            channels,
         })?;
+        let mut next_source_check = Instant::now() + Duration::from_millis(250);
         let mut clock_recovery = crate::clock_sync::ClockRecovery::new();
         let mut previous_clock_mode = None;
         let mut last_clock_report = 0u64;
         let mut previous_packet_start = None;
         while !stop.load(Ordering::Acquire) {
+            if follow_default && Instant::now() >= next_source_check {
+                let current =
+                    unsafe { enumerator.GetDefaultAudioEndpoint(expected_flow, eCommunications) }
+                        .and_then(|endpoint| unsafe { endpoint.GetId() });
+                let still_selected = current.ok().is_some_and(|id| {
+                    let pointer = TaskMem(id.0);
+                    unsafe { PWSTR(pointer.0).to_string() }
+                        .is_ok_and(|id| id.eq_ignore_ascii_case(&source_id))
+                });
+                if !still_selected {
+                    return Err(DefaultChanged.into());
+                }
+                next_source_check = Instant::now() + Duration::from_millis(250);
+            }
             // A zero packet count is absence of data, not proof of silence.
             while unsafe { capture.GetNextPacketSize()? } > 0 {
                 let mut data = std::ptr::null_mut();
@@ -700,7 +860,7 @@ mod platform {
                 })();
                 // Release even when conversion has failed, before propagating it.
                 unsafe { capture.ReleaseBuffer(frames)? };
-                let samples = samples?;
+                let samples = remap_channels(samples?, format.channels, channels);
                 if frames == 0 {
                     break;
                 }
@@ -736,7 +896,7 @@ mod platform {
                 sink(CaptureEvent::Packet {
                     track,
                     sample_rate: format.sample_rate,
-                    channels: format.channels,
+                    channels,
                     device_frame,
                     qpc_100ns: estimate.qpc_100ns,
                     samples,
@@ -778,6 +938,7 @@ mod platform {
         _track: usize,
         _device: &DeviceInfo,
         _stop: &AtomicBool,
+        _fixed_device_ids: &[String],
         _sink: &mut dyn FnMut(CaptureEvent) -> Result<()>,
     ) -> Result<()> {
         bail!("WASAPI 録音は Windows 11 で利用してください")
@@ -817,6 +978,68 @@ mod tests {
             discontinuity: false,
             timestamp_valid: true,
         }
+    }
+
+    #[test]
+    fn dynamic_sources_keep_the_same_channels_with_different_mix_formats() {
+        assert_eq!(
+            remap_channels(vec![1.0, -0.5], 1, 2),
+            [1.0, 1.0, -0.5, -0.5]
+        );
+        assert_eq!(remap_channels(vec![1.0, -0.5], 2, 1), [0.25]);
+        assert_eq!(remap_channels(vec![1.0, -0.5], 2, 2), [1.0, -0.5]);
+        assert_eq!(
+            remap_channels(vec![0.0, 0.0, 1.0], 3, 2),
+            [1.0 / 3.0, 1.0 / 3.0]
+        );
+    }
+
+    #[test]
+    fn default_switch_restarts_without_waiting_for_the_regular_retry() -> Result<()> {
+        let device = DeviceInfo::default_selection(DeviceKind::Microphone);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+        let stop = AtomicBool::new(false);
+        let mut count = 0;
+        retry_capture(
+            0,
+            &device,
+            &sender,
+            &stop,
+            Duration::from_millis(5),
+            |sink| {
+                count += 1;
+                sink(ready(1))?;
+                if count == 1 {
+                    return Err(DefaultChanged.into());
+                }
+                sink(test_packet(0))?;
+                stop.store(true, Ordering::Release);
+                Ok(())
+            },
+        )?;
+        let events: Vec<_> = receiver.try_iter().collect();
+        assert!(matches!(
+            &events[2],
+            CaptureEvent::Connection {
+                connected: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[3],
+            CaptureEvent::Connection {
+                connected: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[5],
+            CaptureEvent::Packet {
+                discontinuity: true,
+                ..
+            }
+        ));
+        Ok(())
     }
 
     #[test]

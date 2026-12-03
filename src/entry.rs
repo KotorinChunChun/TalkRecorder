@@ -45,7 +45,7 @@ pub fn run(console: bool) -> anyhow::Result<()> {
     if args.iter().any(|arg| arg == "--list-devices") {
         println!(
             "{}",
-            serde_json::to_string_pretty(&talk_recorder::capture::enumerate_devices()?)?
+            serde_json::to_string_pretty(&talk_recorder::capture::enumerate_sources()?)?
         );
         return Ok(());
     }

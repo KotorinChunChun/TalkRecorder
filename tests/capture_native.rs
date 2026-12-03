@@ -112,7 +112,9 @@ mod native {
                 // samples drops here. No waveform, sample value, or audio file.
             }
             CaptureEvent::Error { track, message } => counters[track].errors.push(message),
-            CaptureEvent::Connection { .. } | CaptureEvent::Timing { .. } => {}
+            CaptureEvent::Connection { .. }
+            | CaptureEvent::Timing { .. }
+            | CaptureEvent::Source { .. } => {}
         }
     }
 

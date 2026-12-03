@@ -153,6 +153,7 @@ pub struct Status {
     pub waves: Vec<VecDeque<WavePoint>>,
     pub speech: Vec<SpeechState>,
     pub connected: Vec<bool>,
+    pub sources: Vec<Option<capture::ActiveSource>>,
     pub timing: Vec<Option<ClockEstimate>>,
     pub coverage: Vec<Option<InputCoverage>>,
     audit_warning: AuditWarning,
@@ -174,6 +175,7 @@ impl Default for Status {
             waves: vec![VecDeque::new(); 4],
             speech: vec![SpeechState::Unknown; 4],
             connected: vec![false; 4],
+            sources: vec![None; 4],
             timing: vec![None; 4],
             coverage: vec![None; 4],
             audit_warning: AuditWarning::default(),
@@ -247,7 +249,7 @@ impl Recorder {
                 "処理待ち上限は1秒以上にしてください"
             );
         }
-        let available = capture::enumerate_devices()?;
+        let available = capture::enumerate_sources()?;
         let (slots, devices) = if preview {
             let selection = preview_devices(&config, &available);
             ensure!(!selection.0.is_empty(), "入力を取得できる機器がありません");
@@ -751,13 +753,19 @@ fn run_session(
         stop: Arc::clone(stop),
         handles: Vec::new(),
     };
+    let fixed_device_ids: Arc<[String]> = devices
+        .iter()
+        .filter(|device| !device.follows_default())
+        .map(|device| device.id.clone())
+        .collect();
     for (track, device) in devices.iter().cloned().enumerate() {
-        captures.handles.push(capture::start_capture_resilient(
+        captures.handles.push(capture::start_capture_excluding(
             track,
             device,
             sender.clone(),
             Arc::clone(stop),
             Duration::from_secs_f64(config.reconnect_secs),
+            Arc::clone(&fixed_device_ids),
         ));
     }
     drop(sender);
@@ -769,9 +777,11 @@ fn run_session(
         let result = run_preview(&receiver, &config, &slots, requested, status);
         return result.and(captures.join()).map(|()| false);
     }
+    let mut initial_sources = vec![None; devices.len()];
     let ready = match await_ready(
         &receiver,
         &mut devices,
+        &mut initial_sources,
         requested,
         Duration::from_secs_f64(config.reconnect_secs.clamp(0.1, 10.0)),
     ) {
@@ -784,6 +794,7 @@ fn run_session(
     update(status, |s| {
         for (index, &slot) in slots.iter().enumerate() {
             s.connected[slot] = ready[index];
+            s.sources[slot] = initial_sources[index].clone();
             s.timing[slot] = None;
             s.coverage[slot] = None;
         }
@@ -812,6 +823,16 @@ fn run_session(
         status.phase = RecorderPhase::Recording;
         status.message = "録音中".into();
     });
+    for (slot, source) in slots
+        .iter()
+        .zip(initial_sources)
+        .filter_map(|(slot, source)| source.map(|source| (slot, source)))
+    {
+        log_capture(
+            status,
+            json!({"event":"source","slot":slot,"source":source,"observed_qpc_100ns":origin,"observed_at":chrono::Local::now().to_rfc3339()}),
+        )?;
+    }
     let mut spool = Spool::create(&folder.join("raw"), channels.clone())?;
     Spool::create(&folder.join("processed"), channels.clone())?;
     let mut aligner = Aligner::new(origin, channels.clone(), config.max_pending_secs.max(2.0))?;
@@ -897,6 +918,7 @@ fn run_session(
 fn await_ready(
     receiver: &Receiver<CaptureEvent>,
     devices: &mut [DeviceInfo],
+    sources: &mut [Option<capture::ActiveSource>],
     stop: &AtomicBool,
     timeout: Duration,
 ) -> Result<Vec<bool>> {
@@ -939,7 +961,13 @@ fn await_ready(
             }) => {
                 if let Some(value) = ready.get_mut(track) {
                     *value = false;
+                    sources[track] = None;
                 }
+            }
+            Ok(CaptureEvent::Source { track, source }) => {
+                *sources
+                    .get_mut(track)
+                    .context("音源のトラック番号が不正です")? = Some(source);
             }
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {}
@@ -974,9 +1002,15 @@ fn run_preview(
                     update(status, |status| {
                         status.connected[slot] = connected;
                         if !connected {
+                            status.sources[slot] = None;
                             status.waves[slot].clear();
                         }
                     });
+                }
+            }
+            Ok(CaptureEvent::Source { track, source }) => {
+                if let Some(&slot) = slots.get(track) {
+                    update(status, |s| s.sources[slot] = Some(source));
                 }
             }
             Ok(CaptureEvent::Error { track, message }) => bail!("デバイス{}: {message}", track + 1),
@@ -1139,6 +1173,14 @@ fn ingest(
     aligner: &mut Aligner,
     status: &SharedStatus,
 ) -> Result<()> {
+    if let CaptureEvent::Source { track, source } = &event {
+        let slot = *slots.get(*track).context("音源のトラック番号が不正です")?;
+        update(status, |s| s.sources[slot] = Some(source.clone()));
+        return log_capture(
+            status,
+            json!({"event":"source","slot":slot,"source":source,"observed_qpc_100ns":capture::qpc_100ns(),"observed_at":chrono::Local::now().to_rfc3339()}),
+        );
+    }
     if let CaptureEvent::Timing {
         track,
         received_qpc_100ns,
@@ -1169,6 +1211,7 @@ fn ingest(
             s.connected[slot] = *connected;
             if !connected {
                 s.speech[slot] = SpeechState::Unknown;
+                s.sources[slot] = None;
                 s.timing[slot] = None;
             }
             s.message = if slots.iter().any(|&slot| !s.connected[slot]) {
@@ -2390,9 +2433,11 @@ mod tests {
             fake_device("mic", crate::capture::DeviceKind::Microphone, 1),
             fake_device("speaker", crate::capture::DeviceKind::Speaker, 2),
         ];
+        let mut initial_sources = vec![None; devices.len()];
         let ready = await_ready(
             &receiver,
             &mut devices,
+            &mut initial_sources,
             &AtomicBool::new(false),
             Duration::from_millis(5),
         )?;
