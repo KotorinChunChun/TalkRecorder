@@ -6,7 +6,7 @@ fn print_help() {
         "TalkRecorder {}\n\
          --record --config PATH [--stop-after-secs 秒]\n\
          --preview --config PATH [--stop-after-secs 秒]\n\
-         --list-devices\n\
+         --list-devices / --list-apps\n\
          --recording-audit [--audit-details] --config PATH\n\
          --recording-list [--date YYYY-MM-DD] [--hour 0-23] --config PATH\n\
          --recording-preview --session ID --segment 番号 --track 番号 --config PATH\n\
@@ -43,6 +43,11 @@ pub fn run(console: bool) -> anyhow::Result<()> {
     }
     if console && (args.len() == 1 || args.iter().any(|arg| arg == "--help")) {
         print_help();
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--list-apps") {
+        let sources = talk_recorder::capture::enumerate_applications()?;
+        println!("{}", serde_json::to_string_pretty(&sources)?);
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--list-devices") {

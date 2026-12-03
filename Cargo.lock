@@ -2614,6 +2614,7 @@ name = "talk-recorder"
 version = "0.1.10"
 dependencies = [
  "anyhow",
+ "cc",
  "chrono",
  "eframe",
  "embed-resource",

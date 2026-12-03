@@ -424,7 +424,9 @@ fn preview_devices(config: &Config, available: &[DeviceInfo]) -> (Vec<usize>, Ve
             available
                 .iter()
                 .find(|device| device.id == track.device_id && device.kind == track.kind)
-                .map(|device| (slot, device.clone()))
+                .cloned()
+                .or_else(|| DeviceInfo::configured_application(track.kind, &track.device_id))
+                .map(|device| (slot, device))
         })
         .unzip()
 }
@@ -444,13 +446,18 @@ fn select_devices(
         let device = available
             .iter()
             .find(|d| d.id == track.device_id && d.kind == track.kind)
+            .cloned()
+            .or_else(|| DeviceInfo::configured_application(track.kind, &track.device_id))
             .or_else(|| {
-                cached.iter().find(|d| {
-                    d.id == track.device_id
-                        && d.kind == track.kind
-                        && (1..=8).contains(&d.channels)
-                        && d.sample_rate > 0
-                })
+                cached
+                    .iter()
+                    .find(|d| {
+                        d.id == track.device_id
+                            && d.kind == track.kind
+                            && (1..=8).contains(&d.channels)
+                            && d.sample_rate > 0
+                    })
+                    .cloned()
             })
             .with_context(|| {
                 format!(
@@ -459,7 +466,7 @@ fn select_devices(
                 )
             })?;
         slots.push(slot);
-        devices.push(device.clone());
+        devices.push(device);
     }
     Ok((slots, devices))
 }
@@ -755,7 +762,7 @@ fn run_session(
     };
     let fixed_device_ids: Arc<[String]> = devices
         .iter()
-        .filter(|device| !device.follows_default())
+        .filter(|device| !device.follows_default() && !device.is_application())
         .map(|device| device.id.clone())
         .collect();
     for (track, device) in devices.iter().cloned().enumerate() {

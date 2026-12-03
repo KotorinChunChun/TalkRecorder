@@ -134,7 +134,7 @@ impl App {
             ),
         };
         let device_settings = DeviceSettingsStore::new(&config, allow_automatic);
-        let devices = match capture::enumerate_sources() {
+        let devices = match source_choices() {
             Ok(d) => d,
             Err(e) => {
                 message = format!("デバイスを取得できません: {e:#}");
@@ -437,11 +437,14 @@ impl App {
                             .width(380.)
                             .show_ui(ui, |ui| {
                                 for device in self.devices.iter().filter(|d| d.kind == track.kind) {
-                                    ui.selectable_value(
+                                    let choice = ui.selectable_value(
                                         &mut track.device_id,
                                         device.id.clone(),
                                         &device.name,
                                     );
+                                    if let Some(path) = device.id.strip_prefix("@app:") {
+                                        choice.on_hover_text(path);
+                                    }
                                 }
                             });
                         egui::ComboBox::from_id_salt(("denoise", index))
@@ -474,7 +477,11 @@ impl App {
                         });
                         if track.enabled && let Some(s) = status {
                             if !s.connected[index] && s.running {
-                                ui.label("デバイス再接続待ち");
+                                ui.label(if track.device_id.starts_with("@app:") {
+                                    "指定アプリの音声を待機中"
+                                } else {
+                                    "デバイス再接続待ち"
+                                });
                             } else if let Some(coverage) = s.coverage[index] {
                                 let total = coverage.synchronized_frames
                                     + coverage.unsynchronized_frames
@@ -547,7 +554,7 @@ impl App {
             .add_enabled(can_edit, egui::Button::new("デバイスを再取得"))
             .clicked()
         {
-            match capture::enumerate_sources() {
+            match source_choices() {
                 Ok(d) => self.devices = d,
                 Err(e) => self.message = format!("{e:#}"),
             }
@@ -754,6 +761,15 @@ fn tray_state(phase: RecorderPhase) -> TrayState {
     }
 }
 
+fn source_choices() -> Result<Vec<DeviceInfo>> {
+    let mut devices = capture::enumerate_sources()?;
+    // アプリ一覧を取得できない場合も物理機器は設定可能にする。
+    if let Ok(apps) = capture::enumerate_applications() {
+        devices.extend(apps);
+    }
+    Ok(devices)
+}
+
 fn device_display_name(track: &TrackSettings, devices: &[DeviceInfo]) -> String {
     if track.device_id.is_empty() {
         "未選択".into()
@@ -792,9 +808,10 @@ fn preview_selection(config: &Config, devices: &[DeviceInfo]) -> Vec<(usize, Str
         .enumerate()
         .filter(|(_, track)| {
             track.enabled
-                && devices
-                    .iter()
-                    .any(|device| device.id == track.device_id && device.kind == track.kind)
+                && (DeviceInfo::configured_application(track.kind, &track.device_id).is_some()
+                    || devices
+                        .iter()
+                        .any(|device| device.id == track.device_id && device.kind == track.kind))
         })
         .map(|(slot, track)| (slot, track.device_id.clone()))
         .collect()

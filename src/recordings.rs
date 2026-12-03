@@ -212,7 +212,7 @@ fn collect_segments(
                     && proof.channels.iter().all(|ch| (1..=8).contains(ch)),
                 "録音の確定記録が不正です"
             );
-            validate_complete(folder, number, &proof.channels, proof.frames, format)?;
+            let format = validate_complete(folder, number, &proof.channels, proof.frames, format)?;
             let started = offset(number)
                 .and_then(|frames| i64::try_from(frames / RATE).ok())
                 .and_then(TimeDelta::try_seconds)

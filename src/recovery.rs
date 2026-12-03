@@ -477,7 +477,7 @@ pub(crate) fn validate_complete(
     channels: &[u16],
     frames: u64,
     format: OutputFormat,
-) -> Result<()> {
+) -> Result<OutputFormat> {
     let complete: Complete = read_json(&dir.join(format!("{number:06}.complete.json")))?;
     // 公開後の圧縮変換ではセッション開始時の設定より実ファイルの形式を優先する。
     // format のない旧版と raw 復旧結果には従来の指定を適用する。
@@ -511,7 +511,7 @@ pub(crate) fn validate_complete(
             ensure!(fs::metadata(path)?.len() > 0, "確定音声ファイルが空です");
         }
     }
-    Ok(())
+    Ok(format)
 }
 
 struct RawGroup {

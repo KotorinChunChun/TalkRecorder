@@ -119,6 +119,7 @@ impl Config {
             "録音するデバイスを1つ以上有効にしてください"
         );
         let mut ids = HashSet::new();
+        let mut default_kinds = Vec::new();
         for track in enabled {
             ensure!(
                 !track.device_id.trim().is_empty(),
@@ -126,9 +127,16 @@ impl Config {
                 track.label
             );
             ensure!(
-                ids.insert(&track.device_id),
+                ids.insert(track.device_id.to_lowercase()),
                 "同じデバイスを重複して指定できません"
             );
+            if crate::capture::is_default_selection(track.kind, &track.device_id) {
+                ensure!(
+                    !default_kinds.contains(&track.kind),
+                    "同じ種類の録音枠で追従する既定デバイスは1つだけ選べます"
+                );
+                default_kinds.push(track.kind);
+            }
         }
         Ok(())
     }
@@ -148,7 +156,11 @@ impl Config {
             ensure!(
                 !track.device_id.starts_with("@default:")
                     || crate::capture::is_default_selection(kind, &track.device_id),
-                "既定の通信デバイスと録音枠の種類が一致しません"
+                "既定のデバイスと録音枠の種類が一致しません"
+            );
+            ensure!(
+                crate::capture::validate_application_selection(kind, &track.device_id),
+                "アプリの録音元は、スピーカー枠に実行ファイルの絶対パスで指定してください"
             );
             ensure!(
                 !track.label.trim().is_empty(),
@@ -333,6 +345,21 @@ mod tests {
         let loaded: Config = serde_json::from_value(legacy).unwrap();
         assert_eq!(loaded.format, OutputFormat::Wav);
         assert!(loaded.auto_compact_wav);
+    }
+
+    #[test]
+    fn two_defaults_cannot_record_the_same_device_twice() {
+        let mut config = Config::default();
+        config.tracks[0].device_id = "@default:system-microphone".into();
+        assert!(config.validate().is_ok());
+        config.tracks[1].enabled = true;
+        config.tracks[1].device_id = "@default:microphone".into();
+        assert!(config.validate().is_err());
+        config.tracks[1].device_id = "physical-microphone".into();
+        assert!(config.validate().is_ok());
+        config.tracks[2].enabled = true;
+        config.tracks[2].device_id = "@default:speaker".into();
+        assert!(config.validate().is_ok());
     }
 
     #[test]

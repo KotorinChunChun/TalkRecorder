@@ -2,6 +2,7 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -10,18 +11,37 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod application;
+
+const APPLICATION_PREFIX: &str = "@app:";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceKind {
     Microphone,
     Speaker,
 }
 
-impl DeviceKind {
-    fn default_id(self) -> &'static str {
-        match self {
-            Self::Microphone => "@default:microphone",
-            Self::Speaker => "@default:speaker",
+#[derive(Clone, Copy)]
+enum DefaultRole {
+    System,
+    Communications,
+}
+
+impl DefaultRole {
+    fn id(self, kind: DeviceKind) -> &'static str {
+        match (self, kind) {
+            (Self::System, DeviceKind::Microphone) => "@default:system-microphone",
+            (Self::System, DeviceKind::Speaker) => "@default:system-speaker",
+            (Self::Communications, DeviceKind::Microphone) => "@default:microphone",
+            (Self::Communications, DeviceKind::Speaker) => "@default:speaker",
         }
+    }
+
+    fn selection(kind: DeviceKind, id: &str) -> Option<Self> {
+        [Self::System, Self::Communications]
+            .into_iter()
+            .find(|role| id == role.id(kind))
     }
 }
 
@@ -36,13 +56,36 @@ pub struct DeviceInfo {
 
 impl DeviceInfo {
     pub fn follows_default(&self) -> bool {
-        self.id == self.kind.default_id()
+        is_default_selection(self.kind, &self.id)
     }
 
-    fn default_selection(kind: DeviceKind) -> Self {
+    pub fn is_application(&self) -> bool {
+        application_path(self.kind, &self.id).is_some()
+    }
+
+    pub fn configured_application(kind: DeviceKind, id: &str) -> Option<Self> {
+        Self::application_selection(application_path(kind, id)?)
+    }
+
+    fn application_selection(path: &str) -> Option<Self> {
+        let name = Path::new(path).file_name()?.to_string_lossy();
+        Some(Self {
+            id: format!("{APPLICATION_PREFIX}{path}"),
+            name: format!("アプリ: {name}"),
+            kind: DeviceKind::Speaker,
+            sample_rate: 44_100,
+            channels: 2,
+        })
+    }
+
+    fn default_selection(kind: DeviceKind, role: DefaultRole) -> Self {
         Self {
-            id: kind.default_id().into(),
-            name: "Windowsの既定の通信デバイス".into(),
+            id: role.id(kind).into(),
+            name: match role {
+                DefaultRole::System => "Windowsの既定のデバイス",
+                DefaultRole::Communications => "Windowsの既定の通信デバイス",
+            }
+            .into(),
             kind,
             sample_rate: 48_000,
             channels: if kind == DeviceKind::Microphone { 1 } else { 2 },
@@ -106,14 +149,40 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
 /// 切断中でも選べる既定デバイス枠を含める。
 pub fn enumerate_sources() -> Result<Vec<DeviceInfo>> {
     let mut devices = enumerate_devices()?;
-    devices
-        .extend([DeviceKind::Microphone, DeviceKind::Speaker].map(DeviceInfo::default_selection));
+    for kind in [DeviceKind::Microphone, DeviceKind::Speaker] {
+        devices.extend(
+            [DefaultRole::System, DefaultRole::Communications]
+                .map(|role| DeviceInfo::default_selection(kind, role)),
+        );
+    }
     Ok(devices)
 }
 
 /// 設定の既定枠は機器の接続状態に依存しない。
 pub fn is_default_selection(kind: DeviceKind, id: &str) -> bool {
-    id == kind.default_id()
+    DefaultRole::selection(kind, id).is_some()
+}
+
+pub fn validate_application_selection(kind: DeviceKind, id: &str) -> bool {
+    !id.starts_with(APPLICATION_PREFIX) || application_path(kind, id).is_some()
+}
+
+fn application_path(kind: DeviceKind, id: &str) -> Option<&str> {
+    let path = id.strip_prefix(APPLICATION_PREFIX)?;
+    (kind == DeviceKind::Speaker
+        && !path.contains('\0')
+        && Path::new(path).is_absolute()
+        && Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+    .then_some(path)
+}
+
+pub fn enumerate_applications() -> Result<Vec<DeviceInfo>> {
+    #[cfg(windows)]
+    return application::enumerate();
+    #[cfg(not(windows))]
+    bail!("アプリの音声を録音できるのは Windows 11 です")
 }
 
 /// A common monotonic clock, in the same units as WASAPI's packet timestamps.
@@ -191,7 +260,7 @@ struct DefaultChanged;
 
 impl std::fmt::Display for DefaultChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Windowsの既定の通信デバイスが切り替わりました")
+        f.write_str("Windowsの既定のデバイスが切り替わりました")
     }
 }
 
@@ -513,13 +582,14 @@ mod platform {
     use std::sync::OnceLock;
     use std::time::Duration;
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::Foundation::{HANDLE, RPC_E_CHANGED_MODE};
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
         AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
         AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient,
         IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eRender,
+        WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eRender,
     };
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
@@ -535,7 +605,8 @@ mod platform {
         CoUninitialize, STGM_READ,
     };
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    use windows::core::{Interface, PCWSTR, PWSTR};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::{Interface, Owned, PCWSTR, PWSTR};
 
     struct ComGuard(bool);
 
@@ -729,6 +800,31 @@ mod platform {
         sink: &mut dyn FnMut(CaptureEvent) -> Result<()>,
     ) -> Result<()> {
         let _com = ComGuard::new()?;
+        if let Some(path) = application_path(device.kind, &device.id) {
+            let target = application::Target::find(path)?;
+            let Some(client) = target.activate(stop)? else {
+                return Ok(());
+            };
+            // プロセスループバックでは GetMixFormat を利用せず、
+            // Windows のサンプルと同じ 44.1 kHz/16 bit/ステレオを指定する。
+            let wave = WAVEFORMATEX {
+                wFormatTag: 1,
+                nChannels: 2,
+                nSamplesPerSec: 44_100,
+                nAvgBytesPerSec: 176_400,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let input = Input::initialize(
+                client,
+                &wave,
+                StreamType::Application,
+                Some(device.channels),
+                Some(target.source()),
+            )?;
+            return stream(track, input, stop, || target.check_running(), sink);
+        }
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
         let identifier: Vec<u16> = device.id.encode_utf16().chain(Some(0)).collect();
@@ -741,10 +837,14 @@ mod platform {
         } else {
             eCapture
         };
-        let follow_default = device.follows_default();
-        let endpoint = if follow_default {
-            unsafe { enumerator.GetDefaultAudioEndpoint(expected_flow, eCommunications) }
-                .context("Windowsの既定の通信デバイスを待っています")?
+        let role = DefaultRole::selection(device.kind, &device.id).map(|role| match role {
+            DefaultRole::System => eConsole,
+            DefaultRole::Communications => eCommunications,
+        });
+        let follow_default = role.is_some();
+        let endpoint = if let Some(role) = role {
+            unsafe { enumerator.GetDefaultAudioEndpoint(expected_flow, role) }
+                .with_context(|| format!("{}を待っています", device.name))?
         } else {
             unsafe { enumerator.GetDevice(PCWSTR(identifier.as_ptr())) }
                 .context("選択したデバイスを開けませんでした")?
@@ -760,46 +860,123 @@ mod platform {
                 || !fixed_device_ids
                     .iter()
                     .any(|id| id.eq_ignore_ascii_case(&source_id)),
-            "既定の通信デバイスは別の録音枠で選択されています"
+            "既定のデバイスは別の録音枠で選択されています"
         );
         let client: IAudioClient = unsafe { endpoint.Activate(CLSCTX_ALL, None)? };
         let native_format = TaskMem(unsafe { client.GetMixFormat()? });
-        let format = unsafe { describe_format(native_format.0)? };
-        let flags = if device.kind == DeviceKind::Speaker {
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-        } else {
-            0
-        };
-        unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                1_000_000, // 100 ms endpoint buffer; polling is independent.
-                0,
-                native_format.0,
-                None,
-            )
+        let source = follow_default.then(|| ActiveSource {
+            id: source_id.clone(),
+            name: endpoint_name(&endpoint).unwrap_or_else(|_| source_id.clone()),
+        });
+        let input = Input::initialize(
+            client,
+            native_format.0,
+            if device.kind == DeviceKind::Speaker {
+                StreamType::Loopback
+            } else {
+                StreamType::Input
+            },
+            follow_default.then_some(device.channels),
+            source,
+        )?;
+        stream(
+            track,
+            input,
+            stop,
+            || {
+                if let Some(role) = role {
+                    let still_selected = (|| -> Result<bool> {
+                        let current =
+                            unsafe { enumerator.GetDefaultAudioEndpoint(expected_flow, role)? };
+                        Ok(endpoint_id(&current)?.eq_ignore_ascii_case(&source_id))
+                    })();
+                    if !still_selected.unwrap_or(false) {
+                        return Err(DefaultChanged.into());
+                    }
+                }
+                Ok(())
+            },
+            sink,
+        )
+    }
+
+    enum StreamType {
+        Input,
+        Loopback,
+        Application,
+    }
+
+    struct Input {
+        client: IAudioClient,
+        format: Format,
+        channels: u16,
+        source: Option<ActiveSource>,
+        event: Option<Owned<HANDLE>>,
+    }
+
+    impl Input {
+        fn initialize(
+            client: IAudioClient,
+            wave: *const WAVEFORMATEX,
+            stream_type: StreamType,
+            channels: Option<u16>,
+            source: Option<ActiveSource>,
+        ) -> Result<Self> {
+            let format = unsafe { describe_format(wave)? };
+            let (flags, buffer_time) = match stream_type {
+                StreamType::Input => (0, 1_000_000),
+                StreamType::Loopback => (AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000),
+                StreamType::Application => (
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                    0,
+                ),
+            };
+            unsafe {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_time, 0, wave, None)
+            }
+            .context("WASAPI 共有モードの初期化に失敗しました")?;
+            let event = if matches!(stream_type, StreamType::Application) {
+                let event =
+                    unsafe { Owned::new(CreateEventW(None, false, false, PCWSTR::null())?) };
+                unsafe { client.SetEventHandle(*event)? };
+                Some(event)
+            } else {
+                None
+            };
+            Ok(Self {
+                client,
+                format,
+                channels: channels.unwrap_or(format.channels),
+                source,
+                event,
+            })
         }
-        .context("WASAPI 共有モードの初期化に失敗しました")?;
+    }
+
+    fn stream(
+        track: usize,
+        input: Input,
+        stop: &AtomicBool,
+        mut check_source: impl FnMut() -> Result<()>,
+        sink: &mut dyn FnMut(CaptureEvent) -> Result<()>,
+    ) -> Result<()> {
+        let Input {
+            client,
+            format,
+            channels,
+            source,
+            event,
+        } = input;
         let capture: IAudioCaptureClient = unsafe { client.GetService()? };
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
         unsafe { client.Start()? };
         let _running = RunningClient(client);
-        let channels = if follow_default {
-            device.channels
-        } else {
-            format.channels
-        };
-        if follow_default {
-            sink(CaptureEvent::Source {
-                track,
-                source: ActiveSource {
-                    id: source_id.clone(),
-                    name: endpoint_name(&endpoint).unwrap_or_else(|_| source_id.clone()),
-                },
-            })?;
+        if let Some(source) = source {
+            sink(CaptureEvent::Source { track, source })?;
         }
         sink(CaptureEvent::Ready {
             track,
@@ -812,18 +989,8 @@ mod platform {
         let mut last_clock_report = 0u64;
         let mut previous_packet_start = None;
         while !stop.load(Ordering::Acquire) {
-            if follow_default && Instant::now() >= next_source_check {
-                let current =
-                    unsafe { enumerator.GetDefaultAudioEndpoint(expected_flow, eCommunications) }
-                        .and_then(|endpoint| unsafe { endpoint.GetId() });
-                let still_selected = current.ok().is_some_and(|id| {
-                    let pointer = TaskMem(id.0);
-                    unsafe { PWSTR(pointer.0).to_string() }
-                        .is_ok_and(|id| id.eq_ignore_ascii_case(&source_id))
-                });
-                if !still_selected {
-                    return Err(DefaultChanged.into());
-                }
+            if Instant::now() >= next_source_check {
+                check_source()?;
                 next_source_check = Instant::now() + Duration::from_millis(250);
             }
             // A zero packet count is absence of data, not proof of silence.
@@ -907,7 +1074,11 @@ mod platform {
                     break;
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            if let Some(handle) = &event {
+                unsafe { WaitForSingleObject(**handle, 5) };
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         Ok(())
     }
@@ -996,7 +1167,8 @@ mod tests {
 
     #[test]
     fn default_switch_restarts_without_waiting_for_the_regular_retry() -> Result<()> {
-        let device = DeviceInfo::default_selection(DeviceKind::Microphone);
+        let device =
+            DeviceInfo::default_selection(DeviceKind::Microphone, DefaultRole::Communications);
         let (sender, receiver) = std::sync::mpsc::sync_channel(16);
         let stop = AtomicBool::new(false);
         let mut count = 0;

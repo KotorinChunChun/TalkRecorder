@@ -33,6 +33,14 @@ fn main() {
     };
     println!("cargo:rustc-env=TALKRECORDER_PRODUCT_VERSION={product_version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=src/capture/application_activation.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .flag_if_supported("/std:c++17")
+            .flag_if_supported("/utf-8")
+            .file("src/capture/application_activation.cpp")
+            .compile("talkrecorder_application_activation");
+        println!("cargo:rustc-link-lib=mmdevapi");
         let version = format!("APP_VERSION={major},{minor},{patch},{correction}");
         let text = format!("APP_VERSION_TEXT=\"{product_version}\"");
         embed_resource::compile_for("packaging/version.rc", ["TalkRecorder"], [&version, &text])
