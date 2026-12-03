@@ -1,4 +1,5 @@
 mod capture_command;
+mod recordings_command;
 
 fn print_help() {
     println!(
@@ -7,6 +8,8 @@ fn print_help() {
          --preview --config PATH [--stop-after-secs 秒]\n\
          --list-devices\n\
          --recording-audit [--audit-details] --config PATH\n\
+         --recording-list [--date YYYY-MM-DD] [--hour 0-23] --config PATH\n\
+         --recording-preview --session ID --segment 番号 --track 番号 --config PATH\n\
          --write-default-config / --self-check / --check-storage / --recover / --compact-wav --config PATH\n\
          --check-denoise PLUGIN_ID --config PATH\n\
          入力確認と録音は標準入力の stop または Ctrl+C で正常停止します。",
@@ -98,6 +101,16 @@ pub fn run(console: bool) -> anyhow::Result<()> {
         return capture_command::run(path, preview, stop_after);
     }
     let path = specified_path.unwrap_or_else(talk_recorder::ui::config_path_default);
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--recording-list" | "--recording-preview"))
+    {
+        anyhow::ensure!(
+            console,
+            "録音一覧と試聴は TalkRecorder-cli.exe で実行してください"
+        );
+        return recordings_command::run(&args[1..], &path);
+    }
     if args.iter().any(|arg| arg == "--recording-audit") {
         let config = talk_recorder::config::Config::load(&path)?;
         let details = args.iter().any(|arg| arg == "--audit-details");

@@ -16,6 +16,7 @@ pub mod maintenance;
 #[cfg(windows)]
 mod management;
 pub mod power;
+pub mod recordings;
 pub mod recovery;
 pub mod single_instance;
 pub mod speech;

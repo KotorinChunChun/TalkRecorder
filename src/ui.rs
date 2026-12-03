@@ -29,6 +29,7 @@ use tray_icon::{
 };
 
 mod audit_view;
+mod recordings_view;
 
 fn auto_record_on_startup(startup: bool, origin: &str) -> bool {
     startup && matches!(origin, "via_kotorintoys" | "direct_task")
@@ -74,6 +75,7 @@ struct App {
     message: String,
     page: usize,
     audit_view: audit_view::AuditView,
+    recordings_view: recordings_view::RecordingsView,
     tray: Option<TrayIcon>,
     tray_monitor: Option<TrayMonitor>,
     hidden: bool,
@@ -280,6 +282,7 @@ impl App {
             message,
             page: 0,
             audit_view: audit_view::AuditView::default(),
+            recordings_view: recordings_view::RecordingsView::default(),
             tray,
             tray_monitor,
             hidden: startup,
@@ -972,7 +975,7 @@ impl eframe::App for App {
                 }
             });
             ui.horizontal(|ui| {
-                for (index, label) in ["デバイス", "保存・時間", "音声処理", "録音ログ"]
+                for (index, label) in ["デバイス", "保存・時間", "音声処理", "録音ログ", "録音一覧"]
                     .iter()
                     .enumerate()
                 {
@@ -1060,6 +1063,11 @@ impl eframe::App for App {
             }
         });
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.page == 4 {
+                self.recordings_view
+                    .show(ui, &self.config.output_dir, &self.config.ffmpeg_path);
+                return;
+            }
             if self.page == 3 {
                 self.audit_view.show(ui, &self.config.output_dir);
                 return;
