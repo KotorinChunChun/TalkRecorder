@@ -110,6 +110,7 @@ fn write_status(output: &mut impl Write, status: &Status, preview: bool) -> Resu
         "elapsed_secs": status.elapsed_secs,
         "edited_secs": status.saved_secs,
         "analysis_pending_secs": status.pending_secs,
+        "analysis_bypassed_secs": status.analysis_bypassed_secs,
         "save": status.save_progress(),
         "audit_warning": status.audit_warning(),
         "folder": status.folder,

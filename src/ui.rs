@@ -614,7 +614,7 @@ impl App {
                     "会話なし除外の判定",
                     &mut self.config.timing.discard_silence_secs,
                 );
-                seconds(ui, "処理待ちの上限", &mut self.config.max_pending_secs);
+                seconds(ui, "解析待ちの目安", &mut self.config.max_pending_secs);
                 seconds(ui, "内部確定間隔", &mut self.config.checkpoint_secs);
                 seconds(ui, "再接続間隔", &mut self.config.reconnect_secs);
                 seconds(

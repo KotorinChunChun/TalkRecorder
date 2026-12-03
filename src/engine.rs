@@ -147,6 +147,7 @@ pub struct Status {
     pub elapsed_secs: f64,
     pub saved_secs: f64,
     pub pending_secs: f64,
+    pub analysis_bypassed_secs: f64,
     save_progress: SharedSaveProgress,
     pub folder: Option<PathBuf>,
     pub waves: Vec<VecDeque<WavePoint>>,
@@ -167,6 +168,7 @@ impl Default for Status {
             elapsed_secs: 0.0,
             saved_secs: 0.0,
             pending_secs: 0.0,
+            analysis_bypassed_secs: 0.0,
             save_progress: SharedSaveProgress::default(),
             folder: None,
             waves: vec![VecDeque::new(); 4],
@@ -1082,7 +1084,7 @@ fn acquire(
         let available = source_frames(origin).saturating_sub(CAPTURE_LAG);
         while spool.frames + RATE <= available {
             append_aligned(aligner, spool, RATE as usize, progress, slots, status)?;
-            if let Err(error) = check_backlog(config, progress, &spool.channels) {
+            if let Err(error) = check_spool_limit(config, progress, &spool.channels) {
                 failure.get_or_insert(error);
                 stop.store(true, Ordering::Release);
                 break;
@@ -1236,16 +1238,11 @@ fn append_aligned(
     Ok(())
 }
 
-fn check_backlog(config: &Config, progress: &Progress, channels: &[u16]) -> Result<()> {
+fn check_spool_limit(config: &Config, progress: &Progress, channels: &[u16]) -> Result<()> {
     let produced = progress.produced.load(Ordering::Acquire);
     let analyzed = progress.analyzed.load(Ordering::Acquire);
     let settled = progress.settled.load(Ordering::Acquire);
     let committed = progress.committed.load(Ordering::Acquire);
-    ensure!(
-        (produced.saturating_sub(analyzed) as f64 / RATE as f64) <= config.max_pending_secs,
-        "音声解析の処理待ちが上限（{}秒）を超えたため停止します",
-        config.max_pending_secs
-    );
     let bytes_per_frame = channels.iter().map(|&ch| u64::from(ch)).sum::<u64>() * 4;
     // 原音は公開用ファイル一式の確定まで保持し、処理済み音声だけを
     // コーデックへの書込み位置で解放する。各1秒ファイルの丸め分も確保する。
@@ -1259,6 +1256,12 @@ fn check_backlog(config: &Config, progress: &Progress, channels: &[u16]) -> Resu
         "一時音声の容量が上限を超えたため停止します"
     );
     Ok(())
+}
+
+fn bypass_analysis(already_bypassing: bool, pending_frames: u64, pending_secs: f64) -> bool {
+    // 追いつくまで原音を保持し、閾値付近で解析の再開と見送りを繰り返さない。
+    let threshold = if already_bypassing { 0.25 } else { 0.5 };
+    pending_frames as f64 > (pending_secs * RATE as f64 * threshold).max(RATE as f64)
 }
 
 fn update_wave(
@@ -1364,6 +1367,7 @@ fn analyze(
         Duration::from_secs_f64(config.reconnect_secs),
     )
     .with_timeout(timeout);
+    let mut overloaded = false;
     loop {
         let produced = progress.produced.load(Ordering::Acquire);
         if next >= produced {
@@ -1392,7 +1396,7 @@ fn analyze(
         let mut states = vec![SpeechState::Unknown; channels.len()];
         let mut track_windows = vec![Vec::new(); channels.len()];
         let split_state = metadata.valid.contains(&false);
-        let overloaded = (produced - next) as f64 > config.max_pending_secs * RATE as f64 / 2.0;
+        overloaded = bypass_analysis(overloaded, produced - next, config.max_pending_secs);
         let mut analysis_wait = overloaded;
         if !overloaded {
             for index in 0..channels.len() {
@@ -1509,6 +1513,9 @@ fn analyze(
             .store(output.committed_source, Ordering::Release);
         progress.analyzed.store(next, Ordering::Release);
         update(status, |status| {
+            if overloaded {
+                status.analysis_bypassed_secs += frames as f64 / RATE as f64;
+            }
             if status.phase == RecorderPhase::Recording && analysis_wait {
                 status.message = if overloaded {
                     "録音継続・解析待ちを原音で保持".into()
@@ -2046,11 +2053,15 @@ mod tests {
     }
 
     #[test]
-    fn backlog_limit_and_thread_failures_are_observable() {
+    fn analysis_backlog_keeps_recording_and_thread_failures_are_observable() {
         let config = Config::default();
         let progress = Progress::default();
         progress.produced.store(31 * RATE, Ordering::Release);
-        assert!(check_backlog(&config, &progress, &[1, 2, 1, 2]).is_err());
+        assert!(check_spool_limit(&config, &progress, &[1, 2, 1, 2]).is_ok());
+        assert!(bypass_analysis(false, 31 * RATE, config.max_pending_secs));
+        assert!(bypass_analysis(true, 10 * RATE, config.max_pending_secs));
+        assert!(!bypass_analysis(true, 7 * RATE, config.max_pending_secs));
+        assert!(!bypass_analysis(false, RATE, 1.0));
         let handle = thread::spawn(|| -> Result<()> { bail!("synthetic capture failure") });
         assert!(join_checked(handle, "音声取得").is_err());
         let handle = thread::spawn(|| -> Result<()> { panic!("synthetic panic") });
@@ -2152,9 +2163,9 @@ mod tests {
         progress.produced.store(20 * RATE, Ordering::Release);
         progress.analyzed.store(20 * RATE, Ordering::Release);
         progress.settled.store(20 * RATE, Ordering::Release);
-        assert!(check_backlog(&config, &progress, &[1, 2, 1, 2]).is_err());
+        assert!(check_spool_limit(&config, &progress, &[1, 2, 1, 2]).is_err());
         progress.committed.store(20 * RATE, Ordering::Release);
-        assert!(check_backlog(&config, &progress, &[1, 2, 1, 2]).is_ok());
+        assert!(check_spool_limit(&config, &progress, &[1, 2, 1, 2]).is_ok());
     }
 
     #[test]
@@ -2215,7 +2226,7 @@ mod tests {
             progress
                 .committed
                 .store(produced - 10 * RATE, Ordering::Release);
-            assert!(check_backlog(&config, &progress, &[1, 1, 2, 2]).is_ok());
+            assert!(check_spool_limit(&config, &progress, &[1, 1, 2, 2]).is_ok());
         }
     }
 
