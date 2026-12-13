@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 nnnoiseless = { version = "=0.5.2", default-features = false }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [profile.release]
 strip = true
