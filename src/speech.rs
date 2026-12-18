@@ -1,4 +1,4 @@
-//! speech.cpp 4.1 ABI と隔離プロセスの接続。VAD の欠落を無音として扱わない。
+//! speech.cpp 4.x ABI と隔離プロセスの接続。VAD の欠落を無音として扱わない。
 use crate::SpeechState;
 use crate::denoise_plugins::{LoadedPlugin, PluginCatalog, discover_for_current_exe};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +17,33 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+const DEFAULT_DLL: &str = "runtime/speech/speech.dll";
+const HAAS_DLL: &str = "runtime/haas-v1.5/speech.dll";
+const OLD_HAAS: &str = "runtime/models/Haas-616M-ja-v1.0-Q8_0.gguf";
+const HAAS: &str = "runtime/models/Haas-629M-ja-v1.5-Q8_0.gguf";
+
+fn verify_haas(path: &Path) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "Haas v1.5 を開けません: {}。Prepare-Speech.ps1 -IncludeHaas で準備してください",
+            path.display()
+        )
+    })?;
+    ensure!(
+        file.metadata()?.len() == 683_840_800,
+        "Haas v1.5 のサイズが一致しません"
+    );
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    ensure!(
+        format!("{:x}", hash.finalize())
+            == "33e969d6609e7f511b2bdadbbe32630ce86ec68f179c9d8ee51639d07aea294b",
+        "Haas v1.5 の SHA-256 が一致しません"
+    );
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,9 +64,9 @@ pub struct SpeechSettings {
 impl Default for SpeechSettings {
     fn default() -> Self {
         Self {
-            dll_path: "runtime/speech/speech.dll".into(),
+            dll_path: DEFAULT_DLL.into(),
             vad_model: "runtime/models/silero-vad-309K-v6.2-F32.gguf".into(),
-            haas_model: "runtime/models/Haas-616M-ja-v1.0-Q8_0.gguf".into(),
+            haas_model: HAAS.into(),
             reuse_model: "runtime/models/NVIDIA-NemotronLabs-RE-USE-10M-F32.gguf".into(),
             reuse_laughter_model: "runtime/models/NVIDIA-NemotronLabs-RE-USE-10M-laughter-F32.gguf"
                 .into(),
@@ -54,6 +81,36 @@ impl Default for SpeechSettings {
 }
 
 impl SpeechSettings {
+    // 旧版の標準構成だけを準備後に切り替える。独自パスや未導入の旧環境を維持する。
+    pub(crate) fn upgrade_haas(&mut self) {
+        self.upgrade_haas_if_ready(|| Path::new(HAAS).is_file() && Path::new(HAAS_DLL).is_file());
+    }
+
+    fn upgrade_haas_if_ready(&mut self, ready: impl FnOnce() -> bool) {
+        if self.dll_path == Path::new(DEFAULT_DLL)
+            && self.haas_model == Path::new(OLD_HAAS)
+            && ready()
+        {
+            self.haas_model = HAAS.into();
+        }
+    }
+
+    fn uses_haas15(&self) -> bool {
+        self.haas_enabled
+            && self
+                .haas_model
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(Path::new(HAAS).file_name().unwrap()))
+    }
+
+    fn runtime_path(&self) -> &Path {
+        if self.uses_haas15() && self.dll_path == Path::new(DEFAULT_DLL) {
+            Path::new(HAAS_DLL)
+        } else {
+            &self.dll_path
+        }
+    }
+
     /// 設定編集中にはモデルの存在を要求しない。実際の読み込みは起動ハンドシェイクで行う。
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -621,6 +678,7 @@ type Ptr = *mut c_void;
 type Free = unsafe extern "C" fn(Ptr);
 type StatusFn = unsafe extern "C" fn(Ptr) -> c_int;
 struct Native {
+    api_minor: c_int,
     model_load: unsafe extern "C" fn(*const c_char, Ptr, *mut Ptr) -> c_int,
     model_free: Free,
     params_new: unsafe extern "C" fn(*mut Ptr) -> c_int,
@@ -669,8 +727,9 @@ impl Native {
                 library.get::<unsafe extern "C" fn() -> c_int>(b"speech_api_version_major\0")?;
             let minor =
                 library.get::<unsafe extern "C" fn() -> c_int>(b"speech_api_version_minor\0")?;
+            let api_minor = minor();
             ensure!(
-                major() == 4 && minor() >= 1,
+                major() == 4 && api_minor >= 1,
                 "speech.cpp C API 4.1 以降（major 4）が必要です"
             );
             macro_rules! symbol {
@@ -679,6 +738,7 @@ impl Native {
                 };
             }
             Ok(Self {
+                api_minor,
                 model_load: symbol!("speech_model_load"),
                 model_free: symbol!("speech_model_free"),
                 params_new: symbol!("speech_load_params_new"),
@@ -809,7 +869,17 @@ struct Engine {
 impl Engine {
     fn load(settings: SpeechSettings) -> Result<Self> {
         settings.validate()?;
-        let native = Native::load(&settings.dll_path)?;
+        if settings.uses_haas15() {
+            verify_haas(&settings.haas_model)?;
+        }
+        let native = Native::load(settings.runtime_path())?;
+        if settings.uses_haas15() {
+            // 対応コミットの製品版文字列は旧リリースと同じため ABI を確認する。
+            ensure!(
+                native.api_minor >= 8,
+                "Haas v1.5 には対応版の speech.cpp が必要です"
+            );
+        }
         let vad = native.model(&settings.vad_model, true)?;
         let haas = if settings.haas_enabled {
             Some(native.model(&settings.haas_model, false)?)
@@ -1172,6 +1242,42 @@ mod tests {
         assert!(read_message(&mut BufReader::new(endless)).is_err());
     }
     #[test]
+    fn haas15_upgrade_keeps_switch_and_explicit_paths() {
+        for enabled in [false, true] {
+            let mut s = SpeechSettings {
+                haas_model: OLD_HAAS.into(),
+                haas_enabled: enabled,
+                ..Default::default()
+            };
+            s.upgrade_haas_if_ready(|| false);
+            assert_eq!(s.haas_model, Path::new(OLD_HAAS));
+            s.upgrade_haas_if_ready(|| true);
+            assert_eq!(s.haas_model, Path::new(HAAS));
+            assert_eq!(s.haas_enabled, enabled);
+            s.haas_model = "custom/old.gguf".into();
+            s.upgrade_haas_if_ready(|| true);
+            assert_eq!(s.haas_model, Path::new("custom/old.gguf"));
+        }
+    }
+
+    #[test]
+    fn haas15_selects_its_runtime_only_when_enabled() {
+        let mut s = SpeechSettings::default();
+        assert!(!s.haas_enabled);
+        assert_eq!(s.runtime_path(), Path::new(DEFAULT_DLL));
+        s.haas_enabled = true;
+        assert_eq!(s.runtime_path(), Path::new(HAAS_DLL));
+        s.haas_model = OLD_HAAS.into();
+        assert_eq!(s.runtime_path(), Path::new(DEFAULT_DLL));
+        s.dll_path = "custom.dll".into();
+        s.upgrade_haas_if_ready(|| true);
+        assert_eq!(s.haas_model, Path::new(OLD_HAAS));
+        s.haas_model = HAAS.into();
+        assert_eq!(s.runtime_path(), Path::new("custom.dll"));
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        assert!(verify_haas(tmp.path()).is_err());
+    }
+    #[test]
     fn settings_validation_does_not_require_download() {
         assert!(SpeechSettings::default().validate().is_ok());
         let settings = SpeechSettings {
@@ -1339,6 +1445,9 @@ mod tests {
         let started = std::time::Instant::now();
         let settings = SpeechSettings {
             haas_enabled: true,
+            haas_model: std::env::var_os("TALKRECORDER_TEST_HAAS_MODEL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| HAAS.into()),
             ..Default::default()
         };
         let mut engine = Engine::load(settings).unwrap();

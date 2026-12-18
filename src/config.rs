@@ -225,9 +225,10 @@ impl Config {
         let path = path.as_ref();
         match fs::read(path) {
             Ok(bytes) => {
-                let config: Self = serde_json::from_slice(&bytes)
+                let mut config: Self = serde_json::from_slice(&bytes)
                     .with_context(|| format!("設定ファイルを読み取れません: {}", path.display()))?;
                 config.validate_structure()?;
+                config.speech.upgrade_haas();
                 Ok(config)
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),

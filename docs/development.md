@@ -12,6 +12,16 @@ cargo run --locked
 
 音声ランタイム・モデル・FFmpeg は `runtime/` に取得します。準備スクリプトは固定版と SHA-256 を検証します。音声処理には GPU ドライバーが提供する Vulkan loader が必要です。Haas やノイズ除去の準備は[プラグインと音声処理の説明](denoise-plugins.md)を参照してください。
 
+### Haas-ja-v1.5 の任意導入
+
+`scripts/Prepare-Speech.ps1 -IncludeHaas` は [speech.cpp用Q8_0](https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF/tree/49b03ef0ac04da29405bbab3d19248ffc8a51acf) を取得します。[Third Intelligenceの別形式のGGUF](https://huggingface.co/third-intelligence/Haas-ja-v1.5-GGUF) は haas-gguf 用です。両者を混用しないでください。
+
+モデルカードの要件は speech.cpp 0.20.0 以降です。正式な0.19.0の配布DLLには対応がないため、[公式の対応済みソース](https://github.com/nyosegawa/speech.cpp/tree/6fe2137264575bbdb18deff5b98dc69f444493b0) と指定のggmlをSHA-256で固定しています。現時点のビルドは製品文字列が0.19.0のままで、C APIは4.8です。Visual Studio 2022のC++ツールとCMake・NinjaでCPU用DLLをビルドし、`runtime/haas-v1.5/build.json` に両コミットとDLLのハッシュを記録します。標準のVAD・RE-USE用DLLは従来のままです。
+
+モデルだけを別の専用フォルダーに置く場合は `-HaasModelDirectory` を指定し、設定の「Haas モデル」にファイルのフルパスを指定します。設定ファイルを準備スクリプトから変更することはありません。外部配置での任意試験には `TALKRECORDER_TEST_HAAS_MODEL` に同じフルパスを設定し、`cargo test --locked --lib native_haas_optional_model_and_timestamps -- --ignored --nocapture` を実行します。
+
+### 配布用EXE
+
 配布用 EXE は次の手順で `release/v0.1.0/` に置きます。
 
 ```powershell
