@@ -36,6 +36,10 @@ use crate::{
     sync_audio::{ANALYSIS_WINDOW_FRAMES, Aligner, InputCoverage},
 };
 
+mod devices;
+pub(crate) use devices::preview_selection;
+use devices::{preview_devices, remember_devices, select_devices};
+
 const RATE: u64 = 48_000;
 const CAPTURE_LAG: u64 = 14_400;
 const WAVE_POINTS: usize = 2_000;
@@ -414,91 +418,6 @@ fn join_checked(handle: JoinHandle<Result<()>>, label: &str) -> Result<()> {
         .with_context(|| format!("{label}スレッドの処理に失敗しました"))
 }
 
-fn preview_devices(config: &Config, available: &[DeviceInfo]) -> (Vec<usize>, Vec<DeviceInfo>) {
-    config
-        .tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, track)| track.enabled)
-        .filter_map(|(slot, track)| {
-            available
-                .iter()
-                .find(|device| device.id == track.device_id && device.kind == track.kind)
-                .cloned()
-                .or_else(|| DeviceInfo::configured_application(track.kind, &track.device_id))
-                .map(|device| (slot, device))
-        })
-        .unzip()
-}
-
-fn select_devices(
-    config: &Config,
-    available: &[DeviceInfo],
-) -> Result<(Vec<usize>, Vec<DeviceInfo>)> {
-    let cached: Vec<DeviceInfo> = match fs::read(config.output_dir.join("device-formats.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("デバイス形式の保存記録が不正です")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(error) => return Err(error.into()),
-    };
-    let mut slots = Vec::new();
-    let mut devices = Vec::new();
-    for (slot, track) in config.tracks.iter().enumerate().filter(|(_, t)| t.enabled) {
-        let device = available
-            .iter()
-            .find(|d| d.id == track.device_id && d.kind == track.kind)
-            .cloned()
-            .or_else(|| DeviceInfo::configured_application(track.kind, &track.device_id))
-            .or_else(|| {
-                cached
-                    .iter()
-                    .find(|d| {
-                        d.id == track.device_id
-                            && d.kind == track.kind
-                            && (1..=8).contains(&d.channels)
-                            && d.sample_rate > 0
-                    })
-                    .cloned()
-            })
-            .with_context(|| {
-                format!(
-                    "{}は未接続で取得形式の記録もありません。一度接続した状態で開始してください",
-                    track.label
-                )
-            })?;
-        slots.push(slot);
-        devices.push(device);
-    }
-    Ok((slots, devices))
-}
-
-fn remember_devices(output: &Path, devices: &[DeviceInfo]) -> Result<()> {
-    fs::create_dir_all(output)?;
-    let path = output.join("device-formats.json");
-    let mut all: Vec<DeviceInfo> = fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    for device in devices {
-        all.retain(|old| old.id != device.id);
-        all.insert(0, device.clone());
-    }
-    all.truncate(128);
-    let temporary = output.join(format!(
-        "device-formats-{}-{}.partial",
-        std::process::id(),
-        capture::qpc_100ns()
-    ));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
-    serde_json::to_writer(&mut file, &all)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temporary, path)?;
-    Ok(())
-}
-
 struct CaptureGroup {
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<Result<()>>>,
@@ -555,6 +474,22 @@ struct SpeechInterval {
 }
 
 impl BlockMetadata {
+    fn validate(&self, frames: u64, track_count: usize) -> Result<()> {
+        let window_count = (frames as usize).div_ceil(ANALYSIS_WINDOW_FRAMES);
+        ensure!(
+            self.frames == frames
+                && self.valid.len() == track_count
+                && self.coverage.len() == track_count
+                && self.valid_windows.len() == track_count
+                && self
+                    .valid_windows
+                    .iter()
+                    .all(|windows| windows.len() == window_count),
+            "一時音声の確定情報が不正です"
+        );
+        Ok(())
+    }
+
     fn speech_intervals(
         &self,
         states: &[SpeechState],
@@ -1430,18 +1365,7 @@ fn analyze(
         let frames = (produced - next).min(RATE);
         let metadata: BlockMetadata =
             serde_json::from_slice(&fs::read(raw.dir.join(format!("{next:020}_valid.json")))?)?;
-        let window_count = (frames as usize).div_ceil(ANALYSIS_WINDOW_FRAMES);
-        ensure!(
-            metadata.frames == frames
-                && metadata.valid.len() == channels.len()
-                && metadata.coverage.len() == channels.len()
-                && metadata.valid_windows.len() == channels.len()
-                && metadata
-                    .valid_windows
-                    .iter()
-                    .all(|windows| windows.len() == window_count),
-            "一時音声の確定情報が不正です"
-        );
+        metadata.validate(frames, channels.len())?;
         let mut tracks = raw.read(next, next + frames)?;
         let mut states = vec![SpeechState::Unknown; channels.len()];
         let mut track_windows = vec![Vec::new(); channels.len()];
@@ -1489,25 +1413,20 @@ fn analyze(
                             )?;
                         }
                     }
-                    Ok(None) => {
-                        analysis_wait = true;
-                        states.fill(SpeechState::Unknown);
-                        track_windows.iter_mut().for_each(Vec::clear);
-                        tracks = raw.read(next, next + frames)?;
-                        break;
-                    }
-                    Err(error) => {
-                        let message = format!(
-                            "音声解析を再準備します。該当区間は原音・判定不能で保持します: {error:#}"
-                        );
-                        log(
-                            &mut output.timeline,
-                            json!({"event":"analysis_error","source_start":next,"message":message}),
-                        )?;
-                        analysis_wait = true;
-                        states.fill(SpeechState::Unknown);
-                        track_windows.iter_mut().for_each(Vec::clear);
+                    failure @ (Ok(None) | Err(_)) => {
+                        if let Err(error) = failure {
+                            let message = format!(
+                                "音声解析を再準備します。該当区間は原音・判定不能で保持します: {error:#}"
+                            );
+                            log(
+                                &mut output.timeline,
+                                json!({"event":"analysis_error","source_start":next,"message":message}),
+                            )?;
+                        }
                         // 一部だけ除去処理済みにしない。原音一式で当該区間を残す。
+                        analysis_wait = true;
+                        states.fill(SpeechState::Unknown);
+                        track_windows.iter_mut().for_each(Vec::clear);
                         tracks = raw.read(next, next + frames)?;
                         break;
                     }
@@ -1590,18 +1509,17 @@ fn analyze(
     }
     let actions = output.editor.finish();
     output.apply(actions, &mut processed)?;
-    let released = if output.committed_source >= next {
-        output.committed_source.div_ceil(RATE).saturating_mul(RATE)
-    } else {
-        output.committed_source
-    };
-    capture_audit.counters.reclaimed_bytes += raw.discard_before(released)?;
-    capture_audit.counters.reclaimed_bytes +=
-        processed.discard_before(if output.settled >= next {
-            output.settled.div_ceil(RATE).saturating_mul(RATE)
+    let discard_limit = |watermark: u64| {
+        if watermark >= next {
+            watermark.div_ceil(RATE).saturating_mul(RATE)
         } else {
-            output.settled
-        })?;
+            watermark
+        }
+    };
+    capture_audit.counters.reclaimed_bytes +=
+        raw.discard_before(discard_limit(output.committed_source))?;
+    capture_audit.counters.reclaimed_bytes +=
+        processed.discard_before(discard_limit(output.settled))?;
     output.timeline.sync_all()?;
     progress
         .committed
@@ -1700,28 +1618,67 @@ impl Output {
         })
     }
 
+    fn open_writer(&mut self) -> Result<&mut JournalWriter> {
+        if self.writer.is_none() {
+            self.writer = Some(JournalWriter::new(
+                &self.folder,
+                self.number,
+                self.channels.clone(),
+                self.config.format,
+                &self.config.ffmpeg_path,
+            )?);
+        }
+        self.writer.as_mut().context("保存ファイルがありません")
+    }
+
+    fn synced_writer(&mut self) -> Result<&mut JournalWriter> {
+        self.open_writer()?;
+        self.timeline.sync_data()?;
+        self.writer.as_mut().context("保存ファイルがありません")
+    }
+
+    fn submit_split(&mut self, at: u64, discard: bool) -> Result<()> {
+        self.synced_writer()?.prepare_finish(at, discard)?;
+        let writer = self.writer.take().context("保存ファイルがありません")?;
+        let recorded_frames = at - self.segment_start;
+        self.finalizer.submit_segment(
+            writer,
+            at,
+            discard,
+            if discard {
+                Counters {
+                    recorded_frames,
+                    excluded_frames: recorded_frames,
+                    ..Counters::default()
+                }
+            } else {
+                Counters {
+                    recorded_frames,
+                    saved_frames: self.segment_frames,
+                    silence_cut_frames: recorded_frames - self.segment_frames,
+                    ..Counters::default()
+                }
+            },
+        )?;
+        self.segment_start = at;
+        if discard {
+            self.saved_frames -= self.segment_frames;
+        }
+        self.committed_source = at;
+        Ok(())
+    }
+
     fn apply(&mut self, actions: Vec<EditAction>, spool: &mut Spool) -> Result<()> {
         self.finalizer.check()?;
         for action in actions {
             match action {
                 EditAction::Keep { start, end } => {
-                    if self.writer.is_none() {
-                        self.writer = Some(JournalWriter::new(
-                            &self.folder,
-                            self.number,
-                            self.channels.clone(),
-                            self.config.format,
-                            &self.config.ffmpeg_path,
-                        )?);
-                    }
+                    let writer = self.open_writer()?;
                     let mut cursor = start;
                     while cursor < end {
                         let part_end = end.min(cursor + RATE);
                         let samples = spool.read(cursor, part_end)?;
-                        self.writer
-                            .as_mut()
-                            .context("保存ファイルがありません")?
-                            .write(&samples)?;
+                        writer.write(&samples)?;
                         cursor = part_end;
                     }
                     self.segment_frames += end - start;
@@ -1732,47 +1689,7 @@ impl Output {
                     self.settled = end;
                 }
                 EditAction::Split { at, discard } => {
-                    if self.writer.is_none() {
-                        self.writer = Some(JournalWriter::new(
-                            &self.folder,
-                            self.number,
-                            self.channels.clone(),
-                            self.config.format,
-                            &self.config.ffmpeg_path,
-                        )?);
-                    }
-                    self.timeline.sync_data()?;
-                    self.writer
-                        .as_mut()
-                        .expect("内部保存")
-                        .prepare_finish(at, discard)?;
-                    if let Some(writer) = self.writer.take() {
-                        let recorded_frames = at - self.segment_start;
-                        self.finalizer.submit_segment(
-                            writer,
-                            at,
-                            discard,
-                            if discard {
-                                Counters {
-                                    recorded_frames,
-                                    excluded_frames: recorded_frames,
-                                    ..Counters::default()
-                                }
-                            } else {
-                                Counters {
-                                    recorded_frames,
-                                    saved_frames: self.segment_frames,
-                                    silence_cut_frames: recorded_frames - self.segment_frames,
-                                    ..Counters::default()
-                                }
-                            },
-                        )?;
-                        self.segment_start = at;
-                    }
-                    if discard {
-                        self.saved_frames -= self.segment_frames;
-                    }
-                    self.committed_source = at;
+                    self.submit_split(at, discard)?;
                 }
             }
             log(
@@ -1787,18 +1704,9 @@ impl Output {
         }
         let checkpoint_frames = (self.config.checkpoint_secs * RATE as f64).round() as u64;
         if self.settled.saturating_sub(self.committed_source) >= checkpoint_frames {
-            if self.writer.is_none() {
-                self.writer = Some(JournalWriter::new(
-                    &self.folder,
-                    self.number,
-                    self.channels.clone(),
-                    self.config.format,
-                    &self.config.ffmpeg_path,
-                )?);
-            }
-            self.timeline.sync_data()?;
-            let writer = self.writer.as_mut().expect("内部保存");
-            writer.checkpoint(self.settled)?;
+            let settled = self.settled;
+            let writer = self.synced_writer()?;
+            writer.checkpoint(settled)?;
             self.committed_source = writer.durable_source();
         }
         Ok(())
@@ -1833,6 +1741,21 @@ fn create_session_folder(base: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::OutputFormat;
+
+    #[test]
+    fn block_metadata_requires_one_window_per_partial_interval() {
+        let mut block = BlockMetadata {
+            frames: RATE - 1,
+            valid: vec![true],
+            coverage: vec![InputCoverage::default()],
+            valid_windows: vec![vec![true; 4]],
+        };
+        assert!(block.validate(RATE - 1, 1).is_ok());
+        assert!(block.validate(RATE, 1).is_err());
+        assert!(block.validate(RATE - 1, 2).is_err());
+        block.valid_windows[0].pop();
+        assert!(block.validate(RATE - 1, 1).is_err());
+    }
 
     #[test]
     fn a_gap_only_protects_its_window_across_all_tracks() -> Result<()> {

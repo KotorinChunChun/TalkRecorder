@@ -6,7 +6,7 @@ use crate::{
     denoise_plugins::{PluginCatalog, discover_for_current_exe},
     desktop_controls::{DesktopAction, DesktopRequests, menu_action, tray_action},
     device_settings::DeviceSettingsStore,
-    engine::{Recorder, RecorderPhase, WavePoint, wave_window_ticks},
+    engine::{Recorder, RecorderPhase, WavePoint, preview_selection, wave_window_ticks},
     maintenance::{self, MaintenanceReport},
     single_instance::{SingleInstance, acquire_or_notify},
     speech::DenoiseMode,
@@ -799,22 +799,6 @@ fn refresh_device_names(config: &mut Config, devices: &[DeviceInfo]) {
             track.device_name.clone_from(&device.name);
         }
     }
-}
-
-fn preview_selection(config: &Config, devices: &[DeviceInfo]) -> Vec<(usize, String)> {
-    config
-        .tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, track)| {
-            track.enabled
-                && (DeviceInfo::configured_application(track.kind, &track.device_id).is_some()
-                    || devices
-                        .iter()
-                        .any(|device| device.id == track.device_id && device.kind == track.kind))
-        })
-        .map(|(slot, track)| (slot, track.device_id.clone()))
-        .collect()
 }
 
 impl eframe::App for App {
