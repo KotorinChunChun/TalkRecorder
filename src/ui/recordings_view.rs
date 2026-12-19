@@ -179,13 +179,38 @@ impl RecordingsView {
                     }
                     for track in &item.tracks {
                         let label = format!("{}を試聴", track.label);
-                        if ui
-                            .add_enabled(self.preview.is_none(), egui::Button::new(label))
-                            .on_hover_text("冒頭を最大8秒再生")
-                            .clicked()
-                        {
+                        let response = ui
+                            .push_id(&track.path, |ui| {
+                                ui.add_enabled(self.preview.is_none(), egui::Button::new(label))
+                                    .on_hover_text("冒頭を最大8秒再生。右クリックでファイル操作")
+                            })
+                            .inner;
+                        if response.clicked() {
                             play = Some((item, track.number));
                         }
+                        response.context_menu(|ui| {
+                            for (label, action) in [
+                                ("ファイルを選択して開く", FileAction::Select),
+                                ("ファイルのパスをコピー", FileAction::CopyPath),
+                                ("ファイル名をコピー", FileAction::CopyName),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    ui.close();
+                                    self.message =
+                                        match file_target(&item.folder, &track.path, action) {
+                                            Ok(FileTarget::Explorer(path)) => select_file(&path)
+                                                .err()
+                                                .map(|e| format!("ファイルを選択できません。{e:#}"))
+                                                .unwrap_or_default(),
+                                            Ok(FileTarget::Clipboard(text)) => {
+                                                ui.ctx().copy_text(text);
+                                                String::new()
+                                            }
+                                            Err(e) => format!("ファイルを確認できません。{e:#}"),
+                                        };
+                                }
+                            }
+                        });
                     }
                     if ui.button("フォルダー").clicked() {
                         open = Some(item.folder.clone());
@@ -224,6 +249,80 @@ fn recordings_recent_restores_filters_and_drops_stale_load() {
     assert_eq!(view.filters(), previous);
     view.set_recent(Vec::new());
     assert!(!view.has_recent());
+}
+
+#[derive(Clone, Copy)]
+enum FileAction {
+    Select,
+    CopyPath,
+    CopyName,
+}
+
+#[derive(Debug, PartialEq)]
+enum FileTarget {
+    Explorer(PathBuf),
+    Clipboard(String),
+}
+
+fn file_target(folder: &Path, path: &Path, action: FileAction) -> anyhow::Result<FileTarget> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        path.parent() == Some(folder),
+        "録音フォルダー外のファイルです"
+    );
+    crate::file_io::ensure_plain_dir(folder)?;
+    crate::file_io::ensure_plain_file(path)?;
+    let path = std::path::absolute(path)?;
+    let text = match action {
+        FileAction::Select => return Ok(FileTarget::Explorer(path)),
+        FileAction::CopyPath => path.as_os_str(),
+        FileAction::CopyName => path.file_name().context("ファイル名がありません")?,
+    };
+    Ok(FileTarget::Clipboard(
+        text.to_str()
+            .context("ファイル名を文字列に変換できません")?
+            .to_owned(),
+    ))
+}
+
+fn select_file(path: &Path) -> anyhow::Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(path)
+        .spawn()?;
+    Ok(())
+}
+
+#[test]
+fn recordings_file_actions_use_exact_track_and_recheck_missing_files() -> anyhow::Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("試験 録音, 1");
+    fs::create_dir(&dir)?;
+    for segment in 1..=2 {
+        for track in 1..=4 {
+            let name = format!("{segment:06}_track{track}.wav");
+            let path = dir.join(&name);
+            fs::write(&path, b"test")?;
+            let absolute = std::path::absolute(&path)?;
+            assert_eq!(
+                file_target(&dir, &path, FileAction::Select)?,
+                FileTarget::Explorer(absolute.clone())
+            );
+            assert_eq!(
+                file_target(&dir, &path, FileAction::CopyPath)?,
+                FileTarget::Clipboard(absolute.display().to_string())
+            );
+            assert_eq!(
+                file_target(&dir, &path, FileAction::CopyName)?,
+                FileTarget::Clipboard(name)
+            );
+            assert!(file_target(root.path(), &path, FileAction::Select).is_err());
+            fs::rename(&path, path.with_extension("moved"))?;
+            assert!(file_target(&dir, &path, FileAction::CopyPath).is_err());
+        }
+    }
+    Ok(())
 }
 
 fn open_folder(folder: &Path) -> anyhow::Result<()> {
