@@ -498,10 +498,16 @@ impl App {
                             }
                         }
                     } else if track.enabled && !track.device_id.is_empty() {
-                        let has_input = status.is_some_and(|s| {
-                            s.waves.get(index).is_some_and(|wave| !wave.is_empty())
-                        });
-                        ui.label(if has_input { "入力確認中" } else { "入力待ち" });
+                        let peak = status.and_then(|s| s.preview_peak(index, now));
+                        let (label, color) = input_level(peak);
+                        let response = ui.colored_label(color, label);
+                        if let Some(value) = peak {
+                            response.on_hover_text(if value > 0.0 {
+                                format!("直近約1秒の最大音量 {:.1} dBFS", 20.0 * value.log10())
+                            } else {
+                                "直近約1秒の最大音量 −∞ dBFS".to_owned()
+                            });
+                        }
                     }
                     if let Some(source) = status.and_then(|s| s.sources[index].as_ref()) {
                         ui.label(egui::RichText::new(&source.name).small());
@@ -689,6 +695,23 @@ impl App {
         });
     }
 }
+fn input_level(peak: Option<f32>) -> (&'static str, Color32) {
+    match peak {
+        None => ("接続待ち", Color32::from_rgb(170, 75, 0)),
+        Some(p) if p >= 0.01 => ("音声入力あり", Color32::from_rgb(0, 120, 75)),
+        Some(p) if p >= 0.0001 => ("入力が小さい", Color32::from_rgb(140, 100, 0)),
+        _ => ("無音", Color32::DARK_GRAY),
+    }
+}
+
+#[test]
+fn preview_level_distinguishes_missing_silent_quiet_and_normal() {
+    assert_eq!(input_level(None).0, "接続待ち");
+    assert_eq!(input_level(Some(0.0)).0, "無音");
+    assert_eq!(input_level(Some(0.0001)).0, "入力が小さい");
+    assert_eq!(input_level(Some(0.01)).0, "音声入力あり");
+}
+
 fn waveform_points<'a>(
     rect: egui::Rect,
     wave: impl Iterator<Item = &'a WavePoint> + Clone,

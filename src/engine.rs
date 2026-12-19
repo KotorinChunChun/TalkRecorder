@@ -51,6 +51,42 @@ pub struct WavePoint {
     pub amplitude: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct InputMeter {
+    buckets: [(u64, f32); 10],
+    received: Option<u64>,
+}
+
+impl InputMeter {
+    const STEP: u64 = QPC_TICKS_PER_SECOND / 10;
+
+    fn observe(&mut self, now: u64, peak: f32) {
+        let tick = now / Self::STEP;
+        let bucket = &mut self.buckets[(tick % 10) as usize];
+        *bucket = (
+            tick,
+            if bucket.0 == tick {
+                bucket.1.max(peak)
+            } else {
+                peak
+            },
+        );
+        self.received = Some(now);
+    }
+
+    fn peak(&self, now: u64) -> Option<f32> {
+        if now.saturating_sub(self.received?) >= QPC_TICKS_PER_SECOND {
+            return None;
+        }
+        let tick = now / Self::STEP;
+        self.buckets
+            .iter()
+            .filter(|(time, _)| tick.saturating_sub(*time) < 10)
+            .map(|(_, peak)| *peak)
+            .reduce(f32::max)
+    }
+}
+
 pub(crate) fn wave_window_ticks(seconds: f64) -> u64 {
     ((seconds * QPC_TICKS_PER_SECOND as f64).round() as u64).clamp(1, 600 * QPC_TICKS_PER_SECOND)
 }
@@ -155,6 +191,7 @@ pub struct Status {
     save_progress: SharedSaveProgress,
     pub folder: Option<PathBuf>,
     pub waves: Vec<VecDeque<WavePoint>>,
+    meters: [InputMeter; 4],
     pub speech: Vec<SpeechState>,
     pub connected: Vec<bool>,
     pub sources: Vec<Option<capture::ActiveSource>>,
@@ -177,6 +214,7 @@ impl Default for Status {
             save_progress: SharedSaveProgress::default(),
             folder: None,
             waves: vec![VecDeque::new(); 4],
+            meters: [InputMeter::default(); 4],
             speech: vec![SpeechState::Unknown; 4],
             connected: vec![false; 4],
             sources: vec![None; 4],
@@ -188,6 +226,10 @@ impl Default for Status {
 }
 
 impl Status {
+    pub(crate) fn preview_peak(&self, slot: usize, now: u64) -> Option<f32> {
+        self.meters[slot].peak(now)
+    }
+
     pub fn audit_warning(&self) -> Option<&'static str> {
         *self.audit_warning.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -946,6 +988,7 @@ fn run_preview(
                         if !connected {
                             status.sources[slot] = None;
                             status.waves[slot].clear();
+                            status.meters[slot] = InputMeter::default();
                         }
                     });
                 }
@@ -1287,6 +1330,13 @@ fn update_wave(
     let bucket = window.div_ceil(WAVE_POINTS as u64);
     let stride = (bucket * rate).div_ceil(QPC_TICKS_PER_SECOND) as usize;
     update(status, |status| {
+        if status.phase == RecorderPhase::Preview {
+            // 波形の描画用に間引く前に短い入力も拾う。
+            let peak = samples
+                .iter()
+                .fold(0.0_f32, |value, sample| value.max(sample.abs()));
+            status.meters[slot].observe(now, peak);
+        }
         let wave = &mut status.waves[slot];
         for (index, frame) in samples.chunks_exact(channels).enumerate().step_by(stride) {
             let time = packet_start + index as u64 * QPC_TICKS_PER_SECOND / rate;
@@ -2232,8 +2282,23 @@ mod tests {
     }
 
     #[test]
+    fn preview_peak_expires_with_or_without_more_packets() {
+        let mut meter = InputMeter::default();
+        assert_eq!(meter.peak(0), None);
+        meter.observe(0, 0.5);
+        meter.observe(1, 0.1);
+        meter.observe(InputMeter::STEP * 9, 0.0);
+        assert_eq!(meter.peak(InputMeter::STEP * 9), Some(0.5));
+        assert_eq!(meter.peak(QPC_TICKS_PER_SECOND), Some(0.0));
+        assert_eq!(meter.peak(QPC_TICKS_PER_SECOND * 2), None);
+    }
+
+    #[test]
     fn preview_clears_only_the_disconnected_wave_and_accepts_new_samples() -> Result<()> {
-        let status = Arc::new(Mutex::new(Status::default()));
+        let status = Arc::new(Mutex::new(Status {
+            phase: RecorderPhase::Preview,
+            ..Status::default()
+        }));
         let config = Config::default();
         let packet = |track, sample| CaptureEvent::Packet {
             track,
@@ -2266,6 +2331,8 @@ mod tests {
             },
         ])?;
         assert!(status.lock().unwrap().waves[0].is_empty());
+        assert_eq!(status.lock().unwrap().preview_peak(0, 0), None);
+        assert_eq!(status.lock().unwrap().preview_peak(2, 0), Some(0.2));
         assert_eq!(
             status.lock().unwrap().waves[2]
                 .iter()
