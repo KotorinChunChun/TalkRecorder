@@ -190,6 +190,8 @@ pub struct Status {
     pub analysis_bypassed_secs: f64,
     save_progress: SharedSaveProgress,
     pub folder: Option<PathBuf>,
+    pub(crate) previous_folders: Vec<PathBuf>,
+    pub(crate) previous_secs: f64,
     pub waves: Vec<VecDeque<WavePoint>>,
     meters: [InputMeter; 4],
     pub speech: Vec<SpeechState>,
@@ -213,6 +215,8 @@ impl Default for Status {
             analysis_bypassed_secs: 0.0,
             save_progress: SharedSaveProgress::default(),
             folder: None,
+            previous_folders: Vec::new(),
+            previous_secs: 0.0,
             waves: vec![VecDeque::new(); 4],
             meters: [InputMeter::default(); 4],
             speech: vec![SpeechState::Unknown; 4],
@@ -802,7 +806,11 @@ fn run_session(
         }))?,
     )?;
     update(status, |status| {
-        status.folder = Some(folder.clone());
+        if let Some(previous) = status.folder.replace(folder.clone()) {
+            status.previous_folders.push(previous);
+            status.previous_secs += status.elapsed_secs;
+            status.elapsed_secs = 0.0;
+        }
         status.running = true;
         status.phase = RecorderPhase::Recording;
         status.message = "録音中".into();

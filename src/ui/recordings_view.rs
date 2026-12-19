@@ -18,9 +18,38 @@ pub(super) struct RecordingsView {
     message: String,
     date: Option<NaiveDate>,
     hour: Option<u32>,
+    recent: Vec<PathBuf>,
+    only_recent: bool,
+    reload: bool,
 }
 
 impl RecordingsView {
+    pub(super) fn set_recent(&mut self, folders: Vec<PathBuf>) {
+        self.recent = folders;
+        if self.only_recent || self.has_recent() {
+            self.select_recent(false);
+        }
+    }
+
+    pub(super) fn has_recent(&self) -> bool {
+        !self.recent.is_empty()
+    }
+
+    pub(super) fn select_recent(&mut self, recent: bool) {
+        self.only_recent = recent && self.has_recent();
+        self.catalog = None;
+        self.loading = None;
+        self.reload = true;
+    }
+
+    fn filters(&self) -> (Option<NaiveDate>, Option<u32>) {
+        if self.only_recent {
+            (None, None)
+        } else {
+            (self.date, self.hour)
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, directory: &Path, ffmpeg: &Path) {
         let changed = self.directory.as_deref() != Some(directory);
         if changed {
@@ -46,6 +75,12 @@ impl RecordingsView {
         }
         let refresh = ui
             .horizontal(|ui| {
+                if self.only_recent {
+                    ui.strong("今回の録音");
+                    if ui.button("元の一覧に戻る").clicked() {
+                        self.select_recent(false);
+                    }
+                }
                 let refresh = ui
                     .add_enabled(self.loading.is_none(), egui::Button::new("再読込"))
                     .clicked();
@@ -58,10 +93,19 @@ impl RecordingsView {
                 refresh
             })
             .inner;
-        if changed || refresh {
+        if changed || refresh || self.reload {
+            self.reload = false;
             self.message.clear();
-            let directory = directory.to_owned();
-            self.loading = Some(background(ui.ctx(), move || recordings::list(&directory)));
+            let folders = self.only_recent.then(|| self.recent.clone());
+            let root = folders
+                .as_ref()
+                .and_then(|items| items.first())
+                .and_then(|path| path.parent())
+                .unwrap_or(directory)
+                .to_owned();
+            self.loading = Some(background(ui.ctx(), move || {
+                recordings::list_selected(&root, folders.as_deref())
+            }));
         }
         if !self.message.is_empty() {
             ui.label(&self.message);
@@ -73,39 +117,48 @@ impl RecordingsView {
                 catalog.unreadable
             ));
         }
-        ui.horizontal(|ui| {
-            let days: std::collections::BTreeSet<_> = catalog
-                .recordings
-                .iter()
-                .map(|item| item.started.date_naive())
-                .collect();
-            egui::ComboBox::from_id_salt("recording-date")
-                .selected_text(
-                    self.date
-                        .map_or_else(|| "すべての日付".into(), |date| date.to_string()),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.date, None, "すべての日付");
-                    for date in days.into_iter().rev() {
-                        ui.selectable_value(&mut self.date, Some(date), date.to_string());
-                    }
-                });
-            egui::ComboBox::from_id_salt("recording-hour")
-                .selected_text(
-                    self.hour
-                        .map_or_else(|| "すべての時間帯".into(), |hour| format!("{hour:02}時台")),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.hour, None, "すべての時間帯");
-                    for hour in 0..24 {
-                        ui.selectable_value(&mut self.hour, Some(hour), format!("{hour:02}時台"));
-                    }
-                });
-        });
+        if !self.only_recent {
+            ui.horizontal(|ui| {
+                let days: std::collections::BTreeSet<_> = catalog
+                    .recordings
+                    .iter()
+                    .map(|item| item.started.date_naive())
+                    .collect();
+                egui::ComboBox::from_id_salt("recording-date")
+                    .selected_text(
+                        self.date
+                            .map_or_else(|| "すべての日付".into(), |date| date.to_string()),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.date, None, "すべての日付");
+                        for date in days.into_iter().rev() {
+                            ui.selectable_value(&mut self.date, Some(date), date.to_string());
+                        }
+                    });
+                egui::ComboBox::from_id_salt("recording-hour")
+                    .selected_text(
+                        self.hour.map_or_else(
+                            || "すべての時間帯".into(),
+                            |hour| format!("{hour:02}時台"),
+                        ),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.hour, None, "すべての時間帯");
+                        for hour in 0..24 {
+                            ui.selectable_value(
+                                &mut self.hour,
+                                Some(hour),
+                                format!("{hour:02}時台"),
+                            );
+                        }
+                    });
+            });
+        }
+        let (date, hour) = self.filters();
         let rows: Vec<_> = catalog
             .recordings
             .iter()
-            .filter(|item| item.matches_time(self.date, self.hour))
+            .filter(|item| item.matches_time(date, hour))
             .collect();
         if rows.is_empty() && self.loading.is_none() {
             ui.label("条件に合う確定済みの録音がありません");
@@ -152,6 +205,25 @@ impl RecordingsView {
             self.message = format!("フォルダーを開けません。{error:#}");
         }
     }
+}
+
+#[test]
+fn recordings_recent_restores_filters_and_drops_stale_load() {
+    let mut view = RecordingsView {
+        date: NaiveDate::from_ymd_opt(2026, 1, 1),
+        hour: Some(23),
+        ..Default::default()
+    };
+    let previous = view.filters();
+    view.set_recent(vec!["root/a".into(), "root/b".into()]);
+    view.loading = Some(mpsc::channel().1);
+    view.select_recent(true);
+    assert!(view.loading.is_none() && view.reload);
+    assert_eq!(view.filters(), (None, None));
+    view.select_recent(false);
+    assert_eq!(view.filters(), previous);
+    view.set_recent(Vec::new());
+    assert!(!view.has_recent());
 }
 
 fn open_folder(folder: &Path) -> anyhow::Result<()> {

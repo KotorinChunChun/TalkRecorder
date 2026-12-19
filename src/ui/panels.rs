@@ -152,14 +152,21 @@ impl App {
                 if self.recovery.is_some() {
                     ui.label("未完了録音を確認中");
                 }
-                ui.label(if self.message.is_empty() {
-                    if self.recovery.is_some() {
-                        ""
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if self.message.is_empty() {
+                        if self.recovery.is_some() {
+                            ""
+                        } else {
+                            "停止中"
+                        }
                     } else {
-                        "停止中"
+                        &self.message
+                    });
+                    if self.recordings_view.has_recent() && ui.button("今回の録音を確認").clicked()
+                    {
+                        self.recordings_view.select_recent(true);
+                        self.page = 4;
                     }
-                } else {
-                    &self.message
                 });
             }
             if let Some(error) = &self.device_save_error {

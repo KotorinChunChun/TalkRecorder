@@ -109,6 +109,10 @@ fn segment_offsets(file: &Path) -> HashMap<u64, u64> {
 }
 
 pub fn list(root: &Path) -> Result<Catalog> {
+    list_selected(root, None)
+}
+
+pub(crate) fn list_selected(root: &Path, folders: Option<&[PathBuf]>) -> Result<Catalog> {
     let mut catalog = Catalog::default();
     if !root.try_exists()? {
         return Ok(catalog);
@@ -116,6 +120,9 @@ pub fn list(root: &Path) -> Result<Catalog> {
     for dir in fs::read_dir(root)? {
         let dir = dir?;
         let path = dir.path();
+        if folders.is_some_and(|folders| !folders.contains(&path)) {
+            continue;
+        }
         if !dir.file_type()?.is_dir() || ensure_plain_dir(&path).is_err() {
             continue;
         }
@@ -399,8 +406,37 @@ mod tests {
         assert_eq!(catalog.recordings.len(), 1);
         assert_eq!(item.tracks[1].label, "スピーカー1");
         assert!(item.matches_time(Some("2026-12-03".parse()?), Some(0)));
+        let other = root.path().join("other");
+        fs::create_dir(&other)?;
+        for name in [
+            "session.json",
+            "000001.complete.json",
+            "000001_track1.wav",
+            "000001_track2.wav",
+        ] {
+            fs::copy(dir.join(name), other.join(name))?;
+        }
+        let selected = list_selected(root.path(), Some(std::slice::from_ref(&dir)))?;
+        assert_eq!(selected.recordings.len(), 1);
+        assert_eq!(selected.recordings[0].folder, dir);
+        let mut next = SegmentWriter::new(
+            &other,
+            2,
+            vec![1, 2],
+            OutputFormat::Wav,
+            Path::new("ffmpeg"),
+        )?;
+        next.write(&[vec![0.25; 16], vec![0.5; 32]])?;
+        next.finish(false)?;
+        assert_eq!(
+            list_selected(root.path(), Some(&[dir.clone(), other]))?
+                .recordings
+                .len(),
+            3
+        );
         fs::remove_file(&item.tracks[1].path)?;
-        let catalog = list(root.path())?;
+        assert_eq!(list(root.path())?.recordings.len(), 2);
+        let catalog = list_selected(root.path(), Some(&[dir]))?;
         assert!(catalog.recordings.is_empty());
         assert_eq!(catalog.unreadable, 1);
         Ok(())

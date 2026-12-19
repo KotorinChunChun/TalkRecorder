@@ -316,6 +316,7 @@ impl App {
             return;
         }
         self.remember_devices();
+        self.recordings_view.set_recent(Vec::new());
         let recording = if resident {
             Recorder::start_resident(self.config.clone())
         } else {
@@ -919,12 +920,67 @@ impl App {
     fn finish_recording(&mut self) {
         if let Some(mut recorder) = self.recorder.take_if(|r| r.is_finished()) {
             let status = recorder.status();
+            let progress = status.save_progress();
             self.message = match recorder.join() {
+                Ok(()) if status.folder.is_some() => {
+                    let duration = status.previous_secs + status.elapsed_secs;
+                    recording_summary(&status.message, progress, duration)
+                }
                 Ok(()) => status.message,
+                Err(e) if progress.failed > 0 => recording_summary(
+                    &format!("{e:#}"),
+                    progress,
+                    status.previous_secs + status.elapsed_secs,
+                ),
                 Err(e) => format!("{e:#}"),
             };
+            if progress.saved > 0 {
+                let mut folders = status.previous_folders;
+                folders.extend(status.folder);
+                self.recordings_view.set_recent(folders);
+            }
         }
     }
+}
+
+fn recording_summary(
+    message: &str,
+    progress: crate::finalize::SaveProgress,
+    seconds: f64,
+) -> String {
+    let note = if progress.failed > 0 {
+        format!("　保存失敗 {} 区間", progress.failed)
+    } else if progress.saved == 0 {
+        "　保存対象なし".to_owned()
+    } else {
+        String::new()
+    };
+    let time = seconds.round() as u64;
+    format!(
+        "{message}{note}　録音時間 {}:{:02}:{:02}",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
+}
+
+#[test]
+fn recordings_summary_distinguishes_skipped_and_failed_segments() {
+    use crate::finalize::SaveProgress;
+    let mut progress = SaveProgress {
+        skipped: 2,
+        ..Default::default()
+    };
+    assert!(recording_summary("完了", progress, 5.).contains("保存対象なし"));
+    progress.failed = 1;
+    let failure = recording_summary("停止", progress, 5.);
+    assert!(failure.contains("保存失敗") && !failure.contains("保存対象なし"));
+    progress.failed = 0;
+    progress.saved = 2;
+    assert_eq!(
+        recording_summary("保存完了", progress, 90061.),
+        "保存完了　録音時間 25:01:01"
+    );
 }
 
 impl eframe::App for App {
