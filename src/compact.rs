@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::Read,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -15,12 +15,10 @@ use serde_json::Value;
 
 use crate::{
     config::OutputFormat,
+    file_io::{ensure_plain_dir, ensure_plain_file, has_plain_file, read_json, write_atomic},
     journal,
-    recovery::{
-        SessionLock, ensure_plain_dir, ensure_plain_file, is_lock_busy, read_json,
-        validate_complete, write_atomic,
-    },
-    storage::hide_console,
+    recovery::{SessionLock, is_lock_busy, validate_complete},
+    storage::{hide_console, track_path},
 };
 
 const RATE: u64 = 48_000;
@@ -434,10 +432,6 @@ fn compact_group(
     Ok(Some((bytes_before, bytes_after)))
 }
 
-fn track_path(dir: &Path, number: u64, track: usize, extension: &str) -> PathBuf {
-    dir.join(format!("{number:06}_track{}.{}", track + 1, extension))
-}
-
 fn validate_wav(path: &Path, channels: u16, frames: u64) -> Result<u64> {
     ensure_plain_file(path)?;
     let bytes = frames
@@ -639,11 +633,7 @@ fn validate_m4a(
 }
 
 fn owned_file(path: &Path) -> Result<File> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => ensure_plain_file(path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    has_plain_file(path)?;
     Ok(OpenOptions::new()
         .write(true)
         .create(true)
@@ -713,32 +703,9 @@ fn validate_remaining_sources(dir: &Path, tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
-fn has_plain_file(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {
-            ensure_plain_file(path)?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn digest(path: &Path) -> Result<u64> {
     ensure_plain_file(path)?;
-    let mut file = File::open(path)?;
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut buffer = [0; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        for &byte in &buffer[..n] {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
-    }
-    Ok(hash)
+    crate::file_io::fnv64(File::open(path)?)
 }
 
 fn remove_converted(dir: &Path, stage: &Path, number: u64, tracks: usize) -> Result<()> {
@@ -820,7 +787,7 @@ mod tests {
         Ok(root)
     }
 
-    fn ffmpeg() -> PathBuf {
+    fn ffmpeg() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/ffmpeg/bin/ffmpeg.exe")
     }
 

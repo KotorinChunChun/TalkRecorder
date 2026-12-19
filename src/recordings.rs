@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::OutputFormat,
     editor::EditAction,
-    recovery::{ensure_plain_dir, ensure_plain_file, read_json, validate_complete},
+    file_io::{ensure_plain_dir, ensure_plain_file, read_json},
+    recovery::validate_complete,
     storage::hide_console,
 };
 
@@ -125,7 +126,7 @@ pub fn list(root: &Path) -> Result<Catalog> {
         let Some(id) = dir.file_name().into_string().ok() else {
             continue;
         };
-        let session = ensure_plain_file(&metadata).and_then(|()| read_json::<Session>(&metadata));
+        let session = read_json::<Session>(&metadata);
         let Ok(session) = session else {
             catalog.unreadable += 1;
             continue;
@@ -151,8 +152,7 @@ pub fn list(root: &Path) -> Result<Catalog> {
                     continue;
                 };
                 let range = child_dir.join("source.json");
-                let offset = ensure_plain_file(&range)
-                    .and_then(|()| read_json::<serde_json::Value>(&range))
+                let offset = read_json::<serde_json::Value>(&range)
                     .ok()
                     .and_then(|value| value["source_start"].as_u64());
                 collect_segments(
@@ -202,7 +202,6 @@ fn collect_segments(
         }
         let path = entry.path();
         let item = (|| -> Result<Recording> {
-            ensure_plain_file(&path)?;
             let proof: Completion = read_json(&path)?;
             let format = proof.format.unwrap_or(fallback);
             ensure!(
@@ -226,7 +225,7 @@ fn collect_segments(
                         .and_then(|&slot| session.config["tracks"][slot]["label"].as_str())
                         .map_or_else(|| format!("トラック{index}"), str::to_owned);
                     let path =
-                        folder.join(format!("{number:06}_track{index}.{}", format.extension()));
+                        crate::storage::track_path(folder, number, index - 1, format.extension());
                     Track {
                         number: index,
                         label,

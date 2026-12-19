@@ -155,7 +155,7 @@ impl RecordingsView {
 }
 
 fn open_folder(folder: &Path) -> anyhow::Result<()> {
-    crate::recovery::ensure_plain_dir(folder)?;
+    crate::file_io::ensure_plain_dir(folder)?;
     std::process::Command::new("explorer.exe")
         .arg(folder)
         .spawn()?;

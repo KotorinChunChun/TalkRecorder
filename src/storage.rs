@@ -11,6 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// トラックの引数は0始まり、公開ファイル名は1始まり。
+pub(crate) fn track_path(dir: &Path, number: u64, track: usize, extension: &str) -> PathBuf {
+    dir.join(format!("{number:06}_track{}.{}", track + 1, extension))
+}
+
 pub struct Spool {
     pub channels: Vec<u16>,
     pub frames: u64,
@@ -314,7 +319,7 @@ impl SegmentWriter {
         };
         for (i, &ch) in channels.iter().enumerate() {
             let ext = format.extension();
-            let final_path = dir.join(format!("{number:06}_track{}.{}", i + 1, ext));
+            let final_path = track_path(dir, number, i, ext);
             let partial = final_path.with_extension(format!("{ext}.partial"));
             ensure!(
                 !final_path.exists() && !partial.exists(),
@@ -486,14 +491,7 @@ impl SegmentWriter {
             let temporary = self
                 .dir
                 .join(format!("{:06}.complete.json.partial", self.number));
-            let mut manifest = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            serde_json::to_writer_pretty(&mut manifest, &value)?;
-            manifest.write_all(b"\n")?;
-            manifest.sync_all()?;
-            drop(manifest);
+            crate::file_io::write_new_json(&temporary, &value)?;
             fs::rename(&temporary, path)?;
         }
         if self.format != OutputFormat::Wav {

@@ -10,6 +10,7 @@ mod device_settings;
 pub mod disk_space;
 pub mod editor;
 pub mod engine;
+mod file_io;
 pub mod finalize;
 pub mod journal;
 pub mod maintenance;

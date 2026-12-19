@@ -3,9 +3,8 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,12 +13,12 @@ use serde_json::Value;
 
 use crate::{
     config::OutputFormat,
+    file_io::{MAX_JSON_BYTES, ensure_plain_dir, ensure_plain_file, read_json, write_atomic},
     journal,
     storage::{SegmentWriter, Spool},
 };
 
 const RATE: u64 = 48_000;
-const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 
 /// 開いている間だけ有効な OS の排他。ファイルの存在を稼働中の根拠にしない。
 pub struct SessionLock {
@@ -30,11 +29,7 @@ impl SessionLock {
     pub fn acquire(session: &Path) -> Result<Self> {
         ensure_plain_dir(session)?;
         let path = session.join("session.lock");
-        match fs::symlink_metadata(&path) {
-            Ok(_) => ensure_plain_file(&path)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        crate::file_io::has_plain_file(&path)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(windows)]
@@ -490,7 +485,7 @@ pub(crate) fn validate_complete(
         "音声一式の確定記録が一致しません"
     );
     for (i, &ch) in channels.iter().enumerate() {
-        let path = dir.join(format!("{number:06}_track{}.{}", i + 1, format.extension()));
+        let path = crate::storage::track_path(dir, number, i, format.extension());
         ensure_plain_file(&path)?;
         if matches!(format, OutputFormat::Wav) {
             let mut file = File::open(&path)?;
@@ -718,71 +713,12 @@ fn finish_group(group: &mut Option<RawGroup>, channels: &[u16]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    ensure_plain_file(path)?;
-    ensure!(
-        fs::metadata(path)?.len() <= MAX_JSON_BYTES,
-        "JSON が大きすぎます: {}",
-        path.display()
-    );
-    serde_json::from_slice(&fs::read(path)?)
-        .with_context(|| format!("JSON を読めません: {}", path.display()))
-}
-
-pub(crate) fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let name = path
-        .file_name()
-        .context("保存ファイル名がありません")?
-        .to_string_lossy();
-    let temporary = path.with_file_name(format!("{name}.{}.{suffix}.partial", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temporary, path)?;
-    Ok(())
-}
-
 fn parse_number(name: &str) -> Option<u64> {
     if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
         name.parse().ok()
     } else {
         None
     }
-}
-
-pub(crate) fn ensure_plain_dir(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        !is_link(&meta) && meta.is_dir(),
-        "通常のフォルダーではありません: {}",
-        path.display()
-    );
-    Ok(())
-}
-pub(crate) fn ensure_plain_file(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        !is_link(&meta) && meta.is_file(),
-        "通常のファイルではありません: {}",
-        path.display()
-    );
-    Ok(())
-}
-fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
 }
 
 #[cfg(test)]

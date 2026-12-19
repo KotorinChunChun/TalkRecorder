@@ -1,7 +1,7 @@
 //! 公開分割とは独立した可逆音声の確定。watermark は確定記録の後だけ進む。
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
@@ -259,40 +259,19 @@ fn journal_dir(session: &Path, number: u64) -> PathBuf {
     session.join("journal").join(format!("{number:06}"))
 }
 fn part_path(dir: &Path, number: u64, track: usize, format: OutputFormat) -> PathBuf {
-    dir.join(format!(
-        "{number:06}_track{}.{}",
-        track + 1,
-        format.extension()
-    ))
+    crate::storage::track_path(dir, number, track, format.extension())
 }
 
 fn digest(path: &Path) -> Result<TrackDigest> {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let bytes = file.metadata()?.len();
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        for &b in &buffer[..n] {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-        }
-    }
+    let hash = crate::file_io::fnv64(file)?;
     Ok(TrackDigest { bytes, fnv64: hash })
 }
 
 fn write_atomic_new(path: &Path, value: &impl Serialize) -> Result<()> {
     let temp = path.with_extension("json.partial");
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
+    crate::file_io::write_new_json(&temp, value)?;
     ensure!(!path.exists(), "確定済みの内部記録を上書きできません");
     fs::rename(temp, path)?;
     Ok(())
@@ -841,6 +820,7 @@ impl Drop for Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     fn audio(frames: usize) -> Vec<Vec<f32>> {
         vec![
             (0..frames).map(|i| i as f32 / frames as f32).collect(),

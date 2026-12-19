@@ -2,11 +2,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CString, c_char, c_int, c_void},
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::Read,
     path::{Component, Path, PathBuf},
 };
 
+use crate::file_io::is_link;
 use anyhow::{Context, Result, bail, ensure};
 use libloading::Library;
 use serde::Deserialize;
@@ -46,17 +47,6 @@ struct Manifest {
     library: String,
     #[serde(default)]
     resources: BTreeMap<String, String>,
-}
-
-fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
 }
 
 fn component_eq(left: Component<'_>, right: Component<'_>) -> bool {

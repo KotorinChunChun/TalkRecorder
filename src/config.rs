@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -255,7 +255,7 @@ impl Config {
         ));
         let mut temporary_created = false;
         let result = (|| -> Result<()> {
-            let mut output = OpenOptions::new()
+            let output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temporary)
@@ -266,10 +266,7 @@ impl Config {
                     )
                 })?;
             temporary_created = true;
-            serde_json::to_writer_pretty(&mut output, self)?;
-            output.write_all(b"\n")?;
-            output.sync_all()?;
-            drop(output);
+            crate::file_io::sync_json(output, self)?;
             fs::rename(&temporary, path)
                 .with_context(|| format!("設定ファイルを置換できません: {}", path.display()))?;
             // Unix ではディレクトリエントリの更新も確定する。Windows のディレクトリ
