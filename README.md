@@ -2,14 +2,16 @@
 
 TalkRecorder は、Windows 11 でマイクとスピーカーの音を同時に録音するアプリです。デバイスごとに音声を保存し、後から同じ場面を聞き比べられます。
 
-- マイク最大2台、スピーカー最大2台を選べます。録音せずに入力波形だけを確認できます。
+- マイク最大2台、スピーカー最大2台を選べます。録音前に入力波形と音量を確認できます。
+- Windowsの既定の音源に追従したり、指定したアプリの再生音を録音したりできます。
+- 停止後に「今回の録音を確認」から区間ごとに試聴できます。試聴ボタンを右クリックすると、ファイルの選択やパスのコピーができます。
 - 全デバイス共通の非発話部分を短くします。切断や解析失敗などで会話の有無を判断できない部分は残します。
 - M4A・Opus・FLAC・WAV で保存できます。空き容量が設定値に達すると録音を止め、取得済みの音声を保存します。
 - 通知領域で動作し、機器の再接続や、異常終了した録音の復旧に対応します。
 
 ## 入手と初回の準備
 
-KotorinToysの一覧でTalkRecorderを選び、「インストール」を押します。単体で導入する場合は、GitHub Releasesの `TalkRecorder-0.1.9-setup.exe` を使います。 [ダウンロード](https://github.com/KotorinChunChun/TalkRecorder/releases/tag/v0.1.9)
+KotorinToysの一覧でTalkRecorderを選び、「インストール」を押します。単体で導入する場合は、GitHub Releasesの `TalkRecorder-0.1.10-setup.exe` を使います。 [ダウンロード](https://github.com/KotorinChunChun/TalkRecorder/releases/tag/v0.1.10)
 
 最初の録音前に、導入先（既定では `%LOCALAPPDATA%\Programs\TalkRecorder`）で次の準備を行います。PowerShell 7とインターネット接続が必要です。
 

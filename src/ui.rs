@@ -430,21 +430,25 @@ impl App {
                     );
                     let name = device_display_name(track, &self.devices);
                     ui.add_enabled_ui(can_edit, |ui| {
-                        egui::ComboBox::from_id_salt(("device", index))
-                            .selected_text(name)
-                            .width(380.)
-                            .show_ui(ui, |ui| {
-                                for device in self.devices.iter().filter(|d| d.kind == track.kind) {
-                                    let choice = ui.selectable_value(
-                                        &mut track.device_id,
-                                        device.id.clone(),
-                                        &device.name,
-                                    );
-                                    if let Some(path) = device.id.strip_prefix("@app:") {
-                                        choice.on_hover_text(path);
+                        ui.scope(|ui| {
+                            ui.set_max_width(380.);
+                            egui::ComboBox::from_id_salt(("device", index))
+                                .selected_text(&name)
+                                .width(380.)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for device in self.devices.iter().filter(|d| d.kind == track.kind) {
+                                        let choice = ui.selectable_value(
+                                            &mut track.device_id,
+                                            device.id.clone(),
+                                            &device.name,
+                                        );
+                                        if let Some(path) = device.id.strip_prefix("@app:") {
+                                            choice.on_hover_text(path);
+                                        }
                                     }
-                                }
-                            });
+                                }).response.on_hover_text(&name);
+                        });
                         egui::ComboBox::from_id_salt(("denoise", index))
                             .selected_text(denoise_name(&track.denoise, &self.plugins))
                             .show_ui(ui, |ui| {
@@ -859,6 +863,13 @@ impl App {
     }
     fn process_smoke_frame(&mut self, ctx: &egui::Context) {
         if let Some(dir) = self.smoke_dir.clone() {
+            if self.smoke_frames == 4
+                && ((self.page == 3 && self.audit_view.is_loading())
+                    || (self.page == 4 && self.recordings_view.is_loading()))
+            {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
             self.smoke_frames += 1;
             if self.smoke_frames == 5 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -881,7 +892,7 @@ impl App {
                     if let Err(e) = result {
                         eprintln!("{e:#}");
                         self.exit = true;
-                    } else if self.page < 3 {
+                    } else if self.page < 4 {
                         self.page += 1;
                         self.smoke_frames = 0;
                     } else {

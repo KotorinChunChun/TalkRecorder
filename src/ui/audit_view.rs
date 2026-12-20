@@ -19,6 +19,10 @@ pub(super) struct AuditView {
 }
 
 impl AuditView {
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, directory: &Path) {
         let directory_changed = self.directory.as_deref() != Some(directory);
         if directory_changed {

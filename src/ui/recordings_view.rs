@@ -24,6 +24,10 @@ pub(super) struct RecordingsView {
 }
 
 impl RecordingsView {
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
     pub(super) fn set_recent(&mut self, folders: Vec<PathBuf>) {
         self.recent = folders;
         if self.only_recent || self.has_recent() {

@@ -444,6 +444,8 @@ mod tests {
         let (release, gate) = mpsc::channel();
         let _release = Release(Some(release));
         let (finished, done) = mpsc::channel();
+        // 高負荷時に初回照会前に停止した場合も、照会処理の解放を確認する。
+        let on_exit = Release(Some(finished));
         let started = Instant::now();
         let result = SpaceMonitor::start_with_probe(
             Path::new("unused"),
@@ -451,8 +453,8 @@ mod tests {
             INTERVAL,
             Duration::from_millis(20),
             move |_| {
+                let _guard = &on_exit;
                 let _ = gate.recv_timeout(Duration::from_secs(2));
-                let _ = finished.send(());
                 Ok(2 * MB)
             },
         );
